@@ -255,7 +255,11 @@ impl Moth {
         // A missing config is not an error: Moth shows demo mail until accounts
         // are configured.
         let config = match Config::default_path() {
-            Ok(path) if !path.exists() => None,
+            Ok(path) if !path.exists() => {
+                // Say so: demo mail is easy to mistake for real mail.
+                moth.status = Some(format!("Demo mail: no config at {}", path.display()));
+                None
+            }
             Ok(path) => Config::load(&path)
                 .map_err(|e| moth.status = Some(e.to_string()))
                 .ok(),
