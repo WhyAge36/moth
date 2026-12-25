@@ -311,9 +311,6 @@ impl Composer {
                     Key::Named(Named::Enter) if command => {
                         Some(text_editor::Binding::Custom(Msg::Send(id)))
                     }
-                    Key::Named(Named::Escape) => {
-                        Some(text_editor::Binding::Custom(Msg::CloseComposer(id)))
-                    }
                     _ => text_editor::Binding::from_key_press(press),
                 }
             })

@@ -176,6 +176,8 @@ enum Msg {
     Open(MessageId),
     SearchStart,
     SearchChanged(String),
+    /// Enter in the search field: open the first result.
+    SearchSubmit,
     SearchEnd,
     ToggleFlag,
     Delete,
@@ -194,7 +196,6 @@ enum Msg {
     Send(window::Id),
     /// Ok carries the error from saving the copy to Sent, if that failed.
     SendDone(window::Id, Result<Option<String>, String>),
-    CloseComposer(window::Id),
     /// Open the file picker for this compose window.
     ComposerAttach(window::Id),
     ComposerRemoveAttachment(window::Id, usize),
@@ -870,6 +871,14 @@ impl Moth {
                 self.search = Some(query);
                 self.select_first();
             }
+            Msg::SearchSubmit => {
+                // Leave the field so j/k, r, d... work on the results.
+                let unfocus = operation::focus("nothing");
+                let Some(first) = self.visible().first().map(|m| m.id) else {
+                    return unfocus;
+                };
+                return Task::batch([unfocus, self.update(Msg::Open(first))]);
+            }
             Msg::SearchEnd => {
                 self.search = None;
                 self.select_first();
@@ -1027,7 +1036,6 @@ impl Moth {
                     }
                 }
             }
-            Msg::CloseComposer(id) => return window::close(id),
             Msg::ComposerAttach(id) => {
                 return Task::perform(
                     async {
@@ -1215,6 +1223,17 @@ impl Moth {
         Subscription::batch(push.into_iter().chain([
             event::listen_with(|event, status, id| match (event, status) {
                 (iced::Event::Keyboard(e), event::Status::Ignored) => Some(Msg::Key(id, e)),
+                // Text fields take Escape just to unfocus themselves; Moth
+                // still wants it to end search or close a compose window.
+                (
+                    iced::Event::Keyboard(
+                        e @ keyboard::Event::KeyPressed {
+                            key: Key::Named(Named::Escape),
+                            ..
+                        },
+                    ),
+                    event::Status::Captured,
+                ) => Some(Msg::Key(id, e)),
                 (iced::Event::Window(window::Event::FileDropped(path)), _) => {
                     Some(Msg::FileDropped(id, path))
                 }
@@ -1279,6 +1298,7 @@ impl Moth {
                 text_input("Search", query)
                     .id(SEARCH_ID)
                     .on_input(Msg::SearchChanged)
+                    .on_submit(Msg::SearchSubmit)
                     .padding([6, 10])
                     .size(14)
                     .style(style::search),
@@ -1291,10 +1311,20 @@ impl Moth {
 
         let list = self.visible();
         let list: Element<'_, Msg> = if list.is_empty() {
-            container(text("Nothing here").size(13).color(style::FAINT))
-                .padding([12, 8])
-                .height(Length::Fill)
-                .into()
+            container(
+                text(
+                    if self.search.as_deref().is_some_and(|q| !q.trim().is_empty()) {
+                        "No mail matches"
+                    } else {
+                        "Nothing here"
+                    },
+                )
+                .size(13)
+                .color(style::FAINT),
+            )
+            .padding([12, 8])
+            .height(Length::Fill)
+            .into()
         } else {
             scrollable(
                 Column::with_children(list.into_iter().map(|m| self.list_item(m))).spacing(2),
@@ -1687,16 +1717,57 @@ fn initial(name: &str) -> String {
         .unwrap_or_default()
 }
 
+/// Every word of the query must appear somewhere in the mail: subject,
+/// sender, recipients, attachment names or body. Case and accents do not
+/// matter, so "grusse" finds "Grüsse".
 fn matches_query(message: &Message, query: &str) -> bool {
-    let query = query.to_lowercase();
-    [
+    let words: Vec<String> = fold(query).split_whitespace().map(str::to_owned).collect();
+    if words.is_empty() {
+        return true;
+    }
+    let mut haystack = String::new();
+    for part in [
         message.subject.as_str(),
         message.from.display(),
-        message.from.email.as_str(),
-        message.body.as_str(),
-    ]
-    .iter()
-    .any(|field| field.to_lowercase().contains(&query))
+        &message.from.email,
+    ] {
+        haystack.push_str(part);
+        haystack.push('\n');
+    }
+    for a in message.to.iter().chain(&message.cc) {
+        haystack.push_str(a.display());
+        haystack.push(' ');
+        haystack.push_str(&a.email);
+        haystack.push('\n');
+    }
+    for name in &message.attachments {
+        haystack.push_str(name);
+        haystack.push('\n');
+    }
+    haystack.push_str(&message.body);
+    let haystack = fold(&haystack);
+    words.iter().all(|w| haystack.contains(w.as_str()))
+}
+
+/// Lowercase without accents, for matching.
+fn fold(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    for c in text.chars().flat_map(char::to_lowercase) {
+        match c {
+            'à' | 'á' | 'â' | 'ä' | 'ã' | 'å' => out.push('a'),
+            'è' | 'é' | 'ê' | 'ë' => out.push('e'),
+            'ì' | 'í' | 'î' | 'ï' => out.push('i'),
+            'ò' | 'ó' | 'ô' | 'ö' | 'õ' | 'ø' => out.push('o'),
+            'ù' | 'ú' | 'û' | 'ü' => out.push('u'),
+            'ç' => out.push('c'),
+            'ñ' => out.push('n'),
+            'ß' => out.push_str("ss"),
+            'æ' => out.push_str("ae"),
+            'œ' => out.push_str("oe"),
+            c => out.push(c),
+        }
+    }
+    out
 }
 
 /// Time for today's mail, day and month for this year, full date otherwise.
@@ -1792,6 +1863,31 @@ mod tests {
         moth.reload();
         moth.select_first();
         moth
+    }
+
+    #[test]
+    fn search_matches_all_words_anywhere() {
+        use moth_core::model::Address;
+        let m = Message {
+            subject: "Klettern am Samstag".into(),
+            from: Address {
+                name: Some("Zoë Keller".into()),
+                email: "zoe@example.ch".into(),
+            },
+            to: vec![Address {
+                name: Some("Luca".into()),
+                email: "luca@example.ch".into(),
+            }],
+            attachments: vec!["Route.pdf".into()],
+            body: "Liebe Grüsse".into(),
+            ..Message::default()
+        };
+        assert!(matches_query(&m, "zoe klettern"));
+        assert!(matches_query(&m, "  KELLER   samstag "));
+        assert!(matches_query(&m, "grusse"));
+        assert!(matches_query(&m, "luca route.pdf"));
+        assert!(!matches_query(&m, "zoe sonntag"));
+        assert_eq!(fold("Straße Æsir"), "strasse aesir");
     }
 
     #[test]
