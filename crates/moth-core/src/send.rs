@@ -415,13 +415,35 @@ fn format_date(seconds: i64) -> String {
         .unwrap_or_default()
 }
 
+/// A random UUID at the sender's domain, like other mail clients use.
 fn new_message_id(domain: &str) -> String {
-    let now = Timestamp::now();
+    format!("<{}@{domain}>", random_uuid())
+}
+
+/// A version 4 UUID, uppercase. Random enough for unique IDs, not for keys.
+fn random_uuid() -> String {
+    use std::hash::{BuildHasher, Hasher};
+
+    let mut bytes = [0u8; 16];
+    for (i, chunk) in bytes.chunks_mut(8).enumerate() {
+        // RandomState is seeded randomly per process; mix in time and a counter.
+        static COUNTER: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        let mut hasher = std::collections::hash_map::RandomState::new().build_hasher();
+        hasher.write_u64(Timestamp::now().as_nanosecond() as u64);
+        hasher.write_u64(COUNTER.fetch_add(1, std::sync::atomic::Ordering::Relaxed));
+        hasher.write_usize(i);
+        chunk.copy_from_slice(&hasher.finish().to_le_bytes());
+    }
+    bytes[6] = (bytes[6] & 0x0f) | 0x40;
+    bytes[8] = (bytes[8] & 0x3f) | 0x80;
+    let hex: String = bytes.iter().map(|b| format!("{b:02X}")).collect();
     format!(
-        "<{}.{}.{}@{domain}>",
-        now.as_second(),
-        now.subsec_nanosecond(),
-        std::process::id()
+        "{}-{}-{}-{}-{}",
+        &hex[..8],
+        &hex[8..12],
+        &hex[12..16],
+        &hex[16..20],
+        &hex[20..]
     )
 }
 
@@ -603,6 +625,20 @@ mod tests {
         assert_eq!(back[0].name, "report.pdf");
         assert_eq!(back[0].content_type, "application/pdf");
         assert_eq!(back[0].data, pdf);
+    }
+
+    #[test]
+    fn message_ids_are_uuids() {
+        let a = new_message_id("icloud.com");
+        let b = new_message_id("icloud.com");
+        assert_ne!(a, b);
+        let uuid = a
+            .trim_matches(['<', '>'])
+            .strip_suffix("@icloud.com")
+            .unwrap();
+        let groups: Vec<_> = uuid.split('-').map(str::len).collect();
+        assert_eq!(groups, [8, 4, 4, 4, 12]);
+        assert_eq!(&uuid[14..15], "4");
     }
 
     #[test]
