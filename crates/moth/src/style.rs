@@ -1,7 +1,8 @@
 //! Moth's visual identity: near-black, quiet greys, one accent.
 
-use iced::widget::{button, container, scrollable, text_input};
-use iced::{Background, Border, Color, Theme, color};
+use iced::font::Weight;
+use iced::widget::{button, container, text_input};
+use iced::{Background, Border, Color, Font, Theme, color};
 
 pub const WINDOW: Color = color!(0x0c0c0c);
 pub const PANE: Color = color!(0x181818);
@@ -13,6 +14,27 @@ pub const FAINT: Color = color!(0x4a4a4a);
 pub const ACCENT: Color = color!(0x3ec6ff);
 
 pub const RADIUS: f32 = 12.0;
+/// Background of the cards for further mail from the same sender.
+pub const CARD: Color = color!(0x202020);
+
+// SF Pro on macOS: Text for small sizes, Display for titles (20pt and up).
+// Elsewhere the system default sans-serif.
+#[cfg(target_os = "macos")]
+pub const BODY: Font = Font::with_name("SF Pro Text");
+#[cfg(target_os = "macos")]
+const DISPLAY: Font = Font::with_name("SF Pro Display");
+#[cfg(not(target_os = "macos"))]
+pub const BODY: Font = Font::DEFAULT;
+#[cfg(not(target_os = "macos"))]
+const DISPLAY: Font = Font::DEFAULT;
+
+pub const fn text(weight: Weight) -> Font {
+    Font { weight, ..BODY }
+}
+
+pub const fn display(weight: Weight) -> Font {
+    Font { weight, ..DISPLAY }
+}
 
 pub fn window(_theme: &Theme) -> container::Style {
     container::Style {
@@ -60,6 +82,14 @@ pub fn list_item(selected: bool) -> impl Fn(&Theme, button::Status) -> button::S
     }
 }
 
+pub fn card(_theme: &Theme) -> container::Style {
+    container::Style {
+        background: Some(CARD.into()),
+        border: Border::default().rounded(10),
+        ..container::Style::default()
+    }
+}
+
 pub fn search(_theme: &Theme, status: text_input::Status) -> text_input::Style {
     text_input::Style {
         background: Background::Color(WINDOW),
@@ -77,17 +107,4 @@ pub fn search(_theme: &Theme, status: text_input::Status) -> text_input::Style {
         value: TEXT,
         selection: Color { a: 0.35, ..ACCENT },
     }
-}
-
-/// Thin scrollbar that is nearly invisible until used.
-pub fn scroll(theme: &Theme, status: scrollable::Status) -> scrollable::Style {
-    let mut style = scrollable::default(theme, status);
-    let active = !matches!(status, scrollable::Status::Active { .. });
-    for rail in [&mut style.vertical_rail, &mut style.horizontal_rail] {
-        rail.background = None;
-        rail.border = Border::default();
-        rail.scroller.background = Background::Color(if active { FAINT } else { SELECTED });
-        rail.scroller.border = Border::default().rounded(4);
-    }
-    style
 }

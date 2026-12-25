@@ -6,6 +6,9 @@
 
 mod demo;
 mod icons;
+#[cfg(target_os = "macos")]
+mod macos;
+mod screenshot;
 mod style;
 
 use iced::keyboard::{self, Key, key::Named};
@@ -14,7 +17,10 @@ use iced::widget::{
     Column, button, column, container, mouse_area, operation, row, scrollable, space, text,
     text_input,
 };
-use iced::{Alignment, Element, Font, Length, Size, Subscription, Task, Theme, font, window};
+use std::time::{Duration, Instant};
+
+use iced::font::Weight;
+use iced::{Alignment, Element, Length, Size, Subscription, Task, Theme, window};
 use jiff::{Timestamp, ZonedDateTime, tz::TimeZone};
 use moth_core::model::{Folder, Message, MessageId, from_same_sender};
 use moth_core::store::Store;
@@ -24,8 +30,13 @@ use icons::Icon;
 
 const SIDEBAR_WIDTH: f32 = 280.0;
 const SEARCH_ID: &str = "search";
+/// Height of the top row (profile title on the left, actions on the right).
+const TOP_BAR: f32 = 32.0;
 /// Horizontal scroll distance (in pixels) that counts as a profile swipe.
-const SWIPE_THRESHOLD: f32 = 80.0;
+const SWIPE_THRESHOLD: f32 = 140.0;
+/// A pause in scroll events this long ends a swipe gesture, including its
+/// momentum. One gesture switches at most one profile.
+const SWIPE_END: Duration = Duration::from_millis(250);
 
 fn main() -> iced::Result {
     iced::application(Moth::new, Moth::update, Moth::view)
@@ -36,13 +47,35 @@ fn main() -> iced::Result {
             background_color: style::WINDOW,
             text_color: style::TEXT,
         })
-        .window(window::Settings {
-            size: Size::new(1180.0, 760.0),
-            decorations: false,
-            min_size: Some(Size::new(720.0, 420.0)),
-            ..window::Settings::default()
-        })
+        .default_font(style::BODY)
+        .window(window_settings())
         .run()
+}
+
+fn window_settings() -> window::Settings {
+    let settings = window::Settings {
+        size: Size::new(1180.0, 760.0),
+        min_size: Some(Size::new(720.0, 420.0)),
+        ..window::Settings::default()
+    };
+    // macOS: a real window (system corners, shadow, resizing) with the title
+    // bar made transparent; the traffic lights are hidden once it opens.
+    #[cfg(target_os = "macos")]
+    let settings = window::Settings {
+        platform_specific: window::settings::PlatformSpecific {
+            title_hidden: true,
+            titlebar_transparent: true,
+            fullsize_content_view: true,
+        },
+        ..settings
+    };
+    // Elsewhere the window manager draws the frame.
+    #[cfg(not(target_os = "macos"))]
+    let settings = window::Settings {
+        decorations: false,
+        ..settings
+    };
+    settings
 }
 
 struct Moth {
@@ -62,7 +95,44 @@ struct Moth {
     search: Option<String>,
     /// Reader takes the whole window.
     expanded: bool,
-    swipe: f32,
+    swipe: Swipe,
+}
+
+/// Turns a stream of horizontal scroll events into at most one profile switch
+/// per gesture.
+#[derive(Default)]
+struct Swipe {
+    distance: f32,
+    /// A switch already happened in this gesture.
+    done: bool,
+    last_event: Option<Instant>,
+}
+
+impl Swipe {
+    /// Returns the profile step (-1 or 1) when this event completes a swipe.
+    fn feed(&mut self, delta: ScrollDelta, now: Instant) -> Option<isize> {
+        let (x, y) = match delta {
+            ScrollDelta::Lines { x, y } => (x * 20.0, y * 20.0),
+            ScrollDelta::Pixels { x, y } => (x, y),
+        };
+        let new_gesture = self
+            .last_event
+            .is_none_or(|last| now.duration_since(last) > SWIPE_END);
+        self.last_event = Some(now);
+        if new_gesture {
+            self.distance = 0.0;
+            self.done = false;
+        }
+        if self.done || x.abs() < y.abs() {
+            return None;
+        }
+        self.distance += x;
+        if self.distance.abs() < SWIPE_THRESHOLD {
+            return None;
+        }
+        self.done = true;
+        Some(if self.distance < 0.0 { 1 } else { -1 })
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -82,6 +152,8 @@ enum Msg {
     Compose,
     ToggleExpand,
     DragWindow,
+    WindowOpened(window::Id),
+    TrafficLightsHidden(usize),
     Synced(String, Result<(), String>),
 }
 
@@ -98,7 +170,7 @@ impl Moth {
             selected: None,
             search: None,
             expanded: false,
-            swipe: 0.0,
+            swipe: Swipe::default(),
         };
 
         // A missing config is not an error: Moth shows demo mail until accounts
@@ -258,14 +330,8 @@ impl Moth {
             Msg::Key(event) => return self.key(event),
             Msg::Profile(i) => self.switch_profile(i),
             Msg::Swipe(delta) => {
-                let x = match delta {
-                    ScrollDelta::Lines { x, .. } => x * 20.0,
-                    ScrollDelta::Pixels { x, .. } => x,
-                };
-                self.swipe += x;
-                if self.swipe.abs() >= SWIPE_THRESHOLD {
-                    self.cycle_profile(if self.swipe < 0.0 { 1 } else { -1 });
-                    self.swipe = 0.0;
+                if let Some(step) = self.swipe.feed(delta, Instant::now()) {
+                    self.cycle_profile(step);
                 }
             }
             Msg::Folder(folder) => {
@@ -309,6 +375,21 @@ impl Moth {
             Msg::Reply | Msg::Forward | Msg::Compose => {}
             Msg::ToggleExpand => self.expanded = !self.expanded,
             Msg::DragWindow => return window::latest().and_then(window::drag),
+            #[cfg(target_os = "macos")]
+            Msg::WindowOpened(id) => {
+                let hide =
+                    window::run(id, macos::hide_traffic_lights).map(Msg::TrafficLightsHidden);
+                return Task::batch([hide, screenshot::after_open(id)]);
+            }
+            #[cfg(not(target_os = "macos"))]
+            Msg::WindowOpened(id) => return screenshot::after_open(id),
+            Msg::TrafficLightsHidden(count) => {
+                if count != 3 {
+                    eprintln!("moth: hid {count} of 3 window buttons");
+                } else if cfg!(feature = "screenshot") {
+                    eprintln!("moth: window buttons hidden");
+                }
+            }
             Msg::Synced(account, result) => {
                 self.syncing = self.syncing.saturating_sub(1);
                 match result {
@@ -380,18 +461,21 @@ impl Moth {
     }
 
     fn subscription(&self) -> Subscription<Msg> {
-        keyboard::listen().map(Msg::Key)
+        Subscription::batch([
+            keyboard::listen().map(Msg::Key),
+            window::open_events().map(Msg::WindowOpened),
+        ])
     }
 
     fn view(&self) -> Element<'_, Msg> {
-        let reader = column![self.toolbar(), self.reader()].spacing(6);
+        let reader = column![self.toolbar(), self.reader()].spacing(4);
         let body: Element<'_, Msg> = if self.expanded {
             reader.into()
         } else {
             row![self.sidebar(), reader].spacing(10).into()
         };
         container(body)
-            .padding(10)
+            .padding([6, 10])
             .width(Length::Fill)
             .height(Length::Fill)
             .style(style::window)
@@ -401,12 +485,15 @@ impl Moth {
     fn sidebar(&self) -> Element<'_, Msg> {
         let header = mouse_area(
             row![
-                text(self.profile_name()).size(22),
+                text(self.profile_name())
+                    .size(20)
+                    .font(style::display(Weight::Bold)),
                 space::horizontal(),
                 icon_button(Icon::Compose, style::MUTED, Msg::Compose),
             ]
+            .height(TOP_BAR)
             .align_y(Alignment::Center)
-            .padding([6, 4]),
+            .padding([0, 4]),
         )
         .on_press(Msg::DragWindow)
         .on_scroll(Msg::Swipe);
@@ -417,7 +504,8 @@ impl Moth {
             let color = if active { style::ACCENT } else { style::MUTED };
             icon_button(folder_icon(folder), color, Msg::Folder(folder))
         }))
-        .spacing(6);
+        .spacing(10);
+        let folders = container(folders).center_x(Length::Fill);
 
         let mut sidebar = column![header, folders].spacing(10);
 
@@ -446,15 +534,20 @@ impl Moth {
             scrollable(
                 Column::with_children(list.into_iter().map(|m| self.list_item(m))).spacing(2),
             )
+            .direction(scrollable::Direction::Vertical(
+                scrollable::Scrollbar::hidden(),
+            ))
             .height(Length::Fill)
-            .style(style::scroll)
             .into()
         };
 
         let profiles = mouse_area(
-            row((0..=self.accounts.len()).map(|i| self.profile_button(i)))
-                .spacing(6)
-                .padding([4, 0]),
+            container(
+                row((0..=self.accounts.len()).map(|i| self.profile_button(i)))
+                    .spacing(10)
+                    .padding([4, 0]),
+            )
+            .center_x(Length::Fill),
         )
         .on_scroll(Msg::Swipe);
 
@@ -466,14 +559,11 @@ impl Moth {
 
     fn list_item<'a>(&self, message: &'a Message) -> Element<'a, Msg> {
         let selected = self.selected == Some(message.id);
-        let sender_font = if message.seen {
-            Font::DEFAULT
+        let sender_font = style::text(if message.seen {
+            Weight::Semibold
         } else {
-            Font {
-                weight: font::Weight::Semibold,
-                ..Font::DEFAULT
-            }
-        };
+            Weight::Bold
+        });
         let dot = container(space())
             .width(6)
             .height(6)
@@ -484,22 +574,19 @@ impl Moth {
             });
         let content = column![
             row![
-                text(message.from.display())
-                    .size(14)
-                    .font(sender_font)
+                one_line(text(message.from.display()).size(14).font(sender_font)),
+                text(format_date(message.date))
+                    .size(12)
+                    .color(style::FAINT)
                     .wrapping(text::Wrapping::None),
-                space::horizontal(),
-                text(format_date(message.date)).size(12).color(style::FAINT),
             ]
-            .spacing(8),
-            text(&message.subject)
-                .size(13)
-                .color(if message.seen {
-                    style::MUTED
-                } else {
-                    style::TEXT
-                })
-                .wrapping(text::Wrapping::None),
+            .spacing(8)
+            .align_y(Alignment::Center),
+            one_line(text(&message.subject).size(13).color(if message.seen {
+                style::MUTED
+            } else {
+                style::TEXT
+            })),
         ]
         .spacing(2);
 
@@ -543,8 +630,8 @@ impl Moth {
         let has_selection = self.selected.is_some();
         let flagged = self.selected().is_some_and(|m| m.flagged);
         let action = |icon, color, msg| {
-            let b = button(icons::Icon::view(icon, 18.0, color))
-                .padding(6)
+            let b = button(icons::Icon::view(icon, 16.0, color))
+                .padding(5)
                 .style(style::ghost);
             if has_selection { b.on_press(msg) } else { b }
         };
@@ -561,7 +648,7 @@ impl Moth {
                 action(Icon::Trash, style::MUTED, Msg::Delete),
             ]
             .spacing(4)
-            .height(40)
+            .height(TOP_BAR)
             .align_y(Alignment::Center),
         )
         .on_press(Msg::DragWindow)
@@ -578,24 +665,35 @@ impl Moth {
                 .center(Length::Fill)
                 .into(),
             Some(message) => {
-                let mut page = column![message_view(message, 26.0)].spacing(36);
+                let mut page = column![message_view(message, 26.0)].spacing(20);
                 let others: Vec<&Message> = from_same_sender(message, &self.messages)
                     .into_iter()
                     .filter(|m| m.folder != Folder::Trash)
                     .collect();
                 if !others.is_empty() {
                     page = page.push(
-                        text(format!("More from {}", message.from.display()))
-                            .size(12)
-                            .color(style::FAINT),
+                        container(
+                            text(format!("More from {}", message.from.display()))
+                                .size(12)
+                                .font(style::text(Weight::Semibold))
+                                .color(style::FAINT),
+                        )
+                        .padding([16, 0]),
                     );
                     for other in others {
-                        page = page.push(message_view(other, 18.0));
+                        page = page.push(
+                            container(message_view(other, 18.0))
+                                .padding(20)
+                                .width(Length::Fill)
+                                .style(style::card),
+                        );
                     }
                 }
-                scrollable(container(page.padding([4, 28])).max_width(820))
+                scrollable(container(page.padding(iced::Padding::new(28.0).top(4))).max_width(820))
+                    .direction(scrollable::Direction::Vertical(
+                        scrollable::Scrollbar::hidden(),
+                    ))
                     .height(Length::Fill)
-                    .style(style::scroll)
                     .into()
             }
         };
@@ -624,18 +722,39 @@ fn sync_task(account: Account, recent_days: u32, store_path: std::path::PathBuf)
 
 fn message_view(message: &Message, subject_size: f32) -> Element<'_, Msg> {
     column![
-        text(&message.subject).size(subject_size),
+        text(&message.subject)
+            .size(subject_size)
+            .font(if subject_size >= 20.0 {
+                style::display(Weight::Bold)
+            } else {
+                style::text(Weight::Bold)
+            }),
         row![
-            text(message.from.display()).size(13).color(style::MUTED),
-            text(&message.from.email).size(13).color(style::FAINT),
-            space::horizontal(),
-            text(format_date(message.date)).size(13).color(style::FAINT),
+            text(message.from.display())
+                .size(13)
+                .font(style::text(Weight::Semibold))
+                .color(style::MUTED)
+                .wrapping(text::Wrapping::None),
+            one_line(text(&message.from.email).size(13).color(style::FAINT)),
+            text(format_date(message.date))
+                .size(13)
+                .color(style::FAINT)
+                .wrapping(text::Wrapping::None),
         ]
         .spacing(8),
         text(&message.body).size(15).line_height(1.5),
     ]
     .spacing(12)
     .into()
+}
+
+/// A single line of text that takes the remaining width and is cut off at its
+/// edge instead of wrapping.
+fn one_line<'a>(text: iced::widget::Text<'a>) -> Element<'a, Msg> {
+    container(text.wrapping(text::Wrapping::None))
+        .width(Length::Fill)
+        .clip(true)
+        .into()
 }
 
 fn icon_button<'a>(icon: Icon, color: iced::Color, msg: Msg) -> Element<'a, Msg> {
@@ -690,4 +809,44 @@ fn format_date(seconds: i64) -> String {
         "%-d %b %Y"
     };
     date.strftime(format).to_string()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn px(x: f32) -> ScrollDelta {
+        ScrollDelta::Pixels { x, y: 0.0 }
+    }
+
+    #[test]
+    fn one_aggressive_swipe_switches_once() {
+        let mut swipe = Swipe::default();
+        let start = Instant::now();
+        let steps: Vec<_> = (0..40)
+            .filter_map(|i| swipe.feed(px(-60.0), start + Duration::from_millis(i * 16)))
+            .collect();
+        assert_eq!(steps, [1]);
+    }
+
+    #[test]
+    fn pause_starts_a_new_gesture() {
+        let mut swipe = Swipe::default();
+        let t = Instant::now();
+        assert_eq!(swipe.feed(px(200.0), t), Some(-1));
+        assert_eq!(swipe.feed(px(200.0), t + Duration::from_millis(100)), None);
+        assert_eq!(
+            swipe.feed(px(200.0), t + Duration::from_millis(500)),
+            Some(-1)
+        );
+    }
+
+    #[test]
+    fn small_and_vertical_scrolls_are_ignored() {
+        let mut swipe = Swipe::default();
+        let t = Instant::now();
+        assert_eq!(swipe.feed(px(-100.0), t), None);
+        let vertical = ScrollDelta::Pixels { x: -50.0, y: 300.0 };
+        assert_eq!(swipe.feed(vertical, t + Duration::from_millis(10)), None);
+    }
 }

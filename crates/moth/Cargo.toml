@@ -8,3 +8,14 @@ license.workspace = true
 moth-core.workspace = true
 iced = { version = "0.14", features = ["tokio", "svg"] }
 jiff = "1.1.1"
+png = { version = "0.18.1", optional = true }
+
+[features]
+# Developer aid: with MOTH_SCREENSHOT=<path>, render the window to a PNG and quit.
+screenshot = ["dep:png"]
+
+[target.'cfg(target_os = "macos")'.dependencies]
+objc2 = "0.6"
+objc2-app-kit = { version = "0.3", default-features = false, features = ["std", "NSResponder", "NSView", "NSWindow", "NSControl", "NSButton"] }
+raw-window-handle = "0.6"
+
