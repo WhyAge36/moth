@@ -22,6 +22,7 @@ use std::time::{Duration, Instant};
 use iced::font::Weight;
 use iced::{Alignment, Element, Length, Size, Subscription, Task, Theme, window};
 use jiff::{Timestamp, ZonedDateTime, tz::TimeZone};
+use moth_core::actions::{self, Action, Change};
 use moth_core::model::{Folder, Message, MessageId, from_same_sender};
 use moth_core::store::Store;
 use moth_core::{Account, Config, sync};
@@ -96,6 +97,14 @@ struct Moth {
     /// Reader takes the whole window.
     expanded: bool,
     swipe: Swipe,
+    /// Accounts from the config, for sync and server actions.
+    configs: Vec<Account>,
+    recent_days: u32,
+    store_path: Option<std::path::PathBuf>,
+    /// Changes waiting to be sent to the server, oldest first.
+    outbox: Vec<Action>,
+    /// A batch of `outbox` is on its way to the server.
+    sending: bool,
 }
 
 /// Turns a stream of horizontal scroll events into at most one profile switch
@@ -155,6 +164,9 @@ enum Msg {
     WindowOpened(window::Id),
     TrafficLightsHidden(usize),
     Synced(String, Result<(), String>),
+    /// Result of sending a batch: per account, an error if it failed, and
+    /// whether the batch contained deletes.
+    Sent(Vec<(String, Option<String>, bool)>),
 }
 
 impl Moth {
@@ -171,6 +183,11 @@ impl Moth {
             search: None,
             expanded: false,
             swipe: Swipe::default(),
+            configs: Vec::new(),
+            recent_days: 0,
+            store_path: None,
+            outbox: Vec::new(),
+            sending: false,
         };
 
         // A missing config is not an error: Moth shows demo mail until accounts
@@ -209,6 +226,9 @@ impl Moth {
                 return (moth, Task::none());
             }
         }
+        moth.configs = config.accounts.clone();
+        moth.recent_days = config.settings.recent_days;
+        moth.store_path = Some(store_path.clone());
         moth.reload();
         moth.select_first();
 
@@ -280,29 +300,117 @@ impl Moth {
         self.messages.iter().find(|m| m.id == id)
     }
 
-    fn selected_mut(&mut self) -> Option<&mut Message> {
-        let id = self.selected?;
-        self.messages.iter_mut().find(|m| m.id == id)
-    }
-
-    fn open(&mut self, id: MessageId) {
+    /// Shows a message the user chose and marks it as read.
+    fn open(&mut self, id: MessageId) -> Task<Msg> {
         self.selected = Some(id);
-        if let Some(message) = self.selected_mut() {
-            message.seen = true;
+        match self.messages.iter().find(|m| m.id == id) {
+            Some(message) if !message.seen => self.change(id, Change::Seen(true)),
+            _ => Task::none(),
         }
     }
 
+    /// Shows the first message without marking it read: Moth picked it, not
+    /// the user.
     fn select_first(&mut self) {
-        match self.visible().first().map(|m| m.id) {
-            Some(id) => self.open(id),
-            None => self.selected = None,
-        }
+        self.selected = self.visible().first().map(|m| m.id);
     }
 
-    fn move_selection(&mut self, step: isize) {
+    /// Applies a change locally (at once) and queues it for the server.
+    fn change(&mut self, id: MessageId, change: Change) -> Task<Msg> {
+        let Some(index) = self.messages.iter().position(|m| m.id == id) else {
+            return Task::none();
+        };
+        let message = &mut self.messages[index];
+        match change {
+            Change::Seen(on) => message.seen = on,
+            Change::Flagged(on) => message.flagged = on,
+            Change::Delete if message.folder == Folder::Trash => return Task::none(),
+            Change::Delete => message.folder = Folder::Trash,
+        }
+
+        // Demo mode: local only.
+        let Some(store) = &mut self.store else {
+            return Task::none();
+        };
+        let target = match store.locate(id) {
+            Ok(Some(target)) => target,
+            Ok(None) => return Task::none(),
+            Err(e) => {
+                self.status = Some(e.to_string());
+                return Task::none();
+            }
+        };
+        let stored = match change {
+            Change::Seen(on) => store.set_seen(id, on),
+            Change::Flagged(on) => store.set_flagged(id, on),
+            // The message reappears in trash, under its new UID, with the
+            // sync that follows the delete.
+            Change::Delete => store.forget(id),
+        };
+        if let Err(e) = stored {
+            self.status = Some(e.to_string());
+        }
+        if change == Change::Delete {
+            self.messages.remove(index);
+        }
+        self.outbox.push(Action { target, change });
+        self.send()
+    }
+
+    /// Sends the queued changes unless a batch is already on its way; changes
+    /// queued meanwhile go out with the next batch.
+    fn send(&mut self) -> Task<Msg> {
+        if self.sending || self.outbox.is_empty() {
+            return Task::none();
+        }
+        self.sending = true;
+        let actions = std::mem::take(&mut self.outbox);
+        let mut batches: Vec<(Account, Vec<Action>)> = Vec::new();
+        for action in actions {
+            let Some(account) = self
+                .configs
+                .iter()
+                .find(|a| a.name == action.target.account)
+            else {
+                continue;
+            };
+            match batches.iter_mut().find(|(a, _)| a.name == account.name) {
+                Some((_, list)) => list.push(action),
+                None => batches.push((account.clone(), vec![action])),
+            }
+        }
+        Task::perform(
+            async move {
+                let mut results = Vec::new();
+                for (account, actions) in batches {
+                    let deletes = actions.iter().any(|a| a.change == Change::Delete);
+                    let error = actions::apply(&account, &actions)
+                        .await
+                        .err()
+                        .map(|e| e.to_string());
+                    results.push((account.name, error, deletes));
+                }
+                results
+            },
+            Msg::Sent,
+        )
+    }
+
+    fn sync(&mut self, account_name: &str) -> Task<Msg> {
+        let (Some(account), Some(path)) = (
+            self.configs.iter().find(|a| a.name == account_name),
+            &self.store_path,
+        ) else {
+            return Task::none();
+        };
+        self.syncing += 1;
+        sync_task(account.clone(), self.recent_days, path.clone())
+    }
+
+    fn move_selection(&mut self, step: isize) -> Task<Msg> {
         let ids: Vec<MessageId> = self.visible().iter().map(|m| m.id).collect();
         let Some(last) = ids.len().checked_sub(1) else {
-            return;
+            return Task::none();
         };
         let next = match self
             .selected
@@ -311,7 +419,7 @@ impl Moth {
             Some(i) => i.saturating_add_signed(step).min(last),
             None => 0,
         };
-        self.open(ids[next]);
+        self.open(ids[next])
     }
 
     fn switch_profile(&mut self, profile: usize) {
@@ -339,7 +447,7 @@ impl Moth {
                 self.search = None;
                 self.select_first();
             }
-            Msg::Open(id) => self.open(id),
+            Msg::Open(id) => return self.open(id),
             Msg::SearchStart => {
                 self.search.get_or_insert_default();
                 return operation::focus(SEARCH_ID);
@@ -353,23 +461,41 @@ impl Moth {
                 self.select_first();
             }
             Msg::ToggleFlag => {
-                if let Some(message) = self.selected_mut() {
-                    message.flagged = !message.flagged;
+                if let Some(message) = self.selected() {
+                    let (id, on) = (message.id, !message.flagged);
+                    return self.change(id, Change::Flagged(on));
                 }
             }
             Msg::Delete => {
                 // Delete moves the message to the server's trash folder; the
                 // server decides when trash is emptied.
+                let Some(message) = self.selected() else {
+                    return Task::none();
+                };
+                if message.folder == Folder::Trash {
+                    return Task::none();
+                }
+                let id = message.id;
                 let next = self.neighbour_after_removal();
-                if let Some(message) = self.selected_mut()
-                    && message.folder != Folder::Trash
-                {
-                    message.folder = Folder::Trash;
-                    match next {
-                        Some(id) => self.open(id),
-                        None => self.selected = None,
+                let task = self.change(id, Change::Delete);
+                self.selected = next;
+                return task;
+            }
+            Msg::Sent(results) => {
+                self.sending = false;
+                let mut tasks = Vec::new();
+                for (account, error, deletes) in results {
+                    // After a failure the store may be ahead of the server, and
+                    // after a delete the mail must show up in trash: re-sync.
+                    if let Some(error) = &error {
+                        self.status = Some(format!("{account}: {error}"));
+                    }
+                    if error.is_some() || deletes {
+                        tasks.push(self.sync(&account));
                     }
                 }
+                tasks.push(self.send());
+                return Task::batch(tasks);
             }
             // Compose, reply and forward will open the compose window.
             Msg::Reply | Msg::Forward | Msg::Compose => {}
@@ -428,14 +554,8 @@ impl Moth {
         let msg = match key.as_ref() {
             Key::Named(Named::Escape) if self.search.is_some() => Msg::SearchEnd,
             Key::Named(Named::Escape) if self.expanded => Msg::ToggleExpand,
-            Key::Named(Named::ArrowDown) | Key::Character("j") => {
-                self.move_selection(1);
-                return Task::none();
-            }
-            Key::Named(Named::ArrowUp) | Key::Character("k") => {
-                self.move_selection(-1);
-                return Task::none();
-            }
+            Key::Named(Named::ArrowDown) | Key::Character("j") => return self.move_selection(1),
+            Key::Named(Named::ArrowUp) | Key::Character("k") => return self.move_selection(-1),
             Key::Named(Named::Delete | Named::Backspace) | Key::Character("d") => Msg::Delete,
             Key::Character("/") => Msg::SearchStart,
             Key::Character("s") => Msg::ToggleFlag,
@@ -817,6 +937,123 @@ mod tests {
 
     fn px(x: f32) -> ScrollDelta {
         ScrollDelta::Pixels { x, y: 0.0 }
+    }
+
+    fn moth_with_store() -> Moth {
+        use moth_core::config::{Folders, Security, Server};
+        use moth_core::model::Address;
+        use moth_core::store::NewMessage;
+
+        let mut store = Store::open_in_memory().unwrap();
+        let inbox = store
+            .folder("iCloud", Folder::Inbox, "INBOX", Some(1))
+            .unwrap();
+        let new = |uid, subject: &str| NewMessage {
+            uid,
+            message_id: None,
+            from: Address {
+                name: None,
+                email: "z@x.ch".into(),
+            },
+            subject: subject.into(),
+            date: i64::from(uid),
+            seen: false,
+            flagged: false,
+            body: String::new(),
+        };
+        store
+            .insert(inbox, &[new(1, "older"), new(2, "newer")])
+            .unwrap();
+        let server = Server {
+            host: "h".into(),
+            port: 993,
+            security: Security::Tls,
+        };
+        let account = Account {
+            name: "iCloud".into(),
+            address: "a@b.c".into(),
+            real_name: None,
+            user_name: None,
+            password_command: "true".into(),
+            imap: server.clone(),
+            smtp: server,
+            folders: Folders::default(),
+        };
+        let mut moth = Moth {
+            accounts: vec!["iCloud".into()],
+            store: Some(store),
+            status: None,
+            syncing: 0,
+            messages: Vec::new(),
+            profile: 0,
+            folder: Folder::Inbox,
+            selected: None,
+            search: None,
+            expanded: false,
+            swipe: Swipe::default(),
+            configs: vec![account],
+            recent_days: 90,
+            store_path: None,
+            outbox: Vec::new(),
+            sending: false,
+        };
+        moth.reload();
+        moth.select_first();
+        moth
+    }
+
+    #[test]
+    fn auto_selection_does_not_mark_read() {
+        let moth = moth_with_store();
+        let selected = moth.selected().unwrap();
+        assert_eq!(selected.subject, "newer");
+        assert!(!selected.seen);
+        assert!(moth.outbox.is_empty() && !moth.sending);
+    }
+
+    #[test]
+    fn changes_apply_locally_and_batch_while_sending() {
+        let mut moth = moth_with_store();
+        let newer = moth.selected.unwrap();
+
+        // Opening marks read and starts sending.
+        let _ = moth.open(newer);
+        assert!(moth.sending);
+        assert!(moth.selected().unwrap().seen);
+
+        // While that batch is out, further changes queue up.
+        let _ = moth.update(Msg::ToggleFlag);
+        assert!(moth.selected().unwrap().flagged);
+        let _ = moth.update(Msg::Delete);
+        assert_eq!(moth.outbox.len(), 2);
+        assert_eq!(moth.outbox[1].change, Change::Delete);
+        assert_eq!(moth.outbox[1].target.uid, 2);
+
+        // Deleted mail leaves the list at once and the next one is shown,
+        // still unread.
+        let store = moth.store.as_ref().unwrap();
+        assert_eq!(store.messages().unwrap().len(), 1);
+        let next = moth.selected().unwrap();
+        assert_eq!(next.subject, "older");
+        assert!(!next.seen);
+
+        // When the batch returns, the queued changes go out next.
+        let _ = moth.update(Msg::Sent(vec![("iCloud".into(), None, false)]));
+        assert!(moth.sending && moth.outbox.is_empty());
+    }
+
+    #[test]
+    fn failed_send_is_reported() {
+        let mut moth = moth_with_store();
+        let id = moth.selected.unwrap();
+        let _ = moth.open(id);
+        let _ = moth.update(Msg::Sent(vec![(
+            "iCloud".into(),
+            Some("boom".into()),
+            false,
+        )]));
+        assert_eq!(moth.status.as_deref(), Some("iCloud: boom"));
+        assert!(!moth.sending);
     }
 
     #[test]
