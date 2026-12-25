@@ -298,7 +298,7 @@ impl Store {
     pub fn messages(&self) -> Result<Vec<Message>, StoreError> {
         let mut stmt = self.conn.prepare(
             "SELECT m.id, f.account, f.role, m.from_name, m.from_email, m.subject, m.date,
-                    m.seen, m.flagged, m.body
+                    m.seen, m.flagged, m.body, m.message_id
              FROM messages m JOIN folders f ON f.id = m.folder_id
              ORDER BY m.date DESC",
         )?;
@@ -314,6 +314,7 @@ impl Store {
                         name: r.get(3)?,
                         email: r.get(4)?,
                     },
+                    message_id: r.get(10)?,
                     subject: r.get(5)?,
                     date: r.get(6)?,
                     seen: r.get(7)?,

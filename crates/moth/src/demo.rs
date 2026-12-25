@@ -120,6 +120,7 @@ pub fn messages(accounts: &[String]) -> Vec<Message> {
                     name: Some(name.into()),
                     email: email.into(),
                 },
+                message_id: None,
                 subject: subject.into(),
                 date: NOW - days_ago * DAY - i as i64 * 3_600,
                 seen,

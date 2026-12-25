@@ -59,6 +59,8 @@ pub struct Message {
     pub account: String,
     pub folder: Folder,
     pub from: Address,
+    /// The Message-ID header, without angle brackets.
+    pub message_id: Option<String>,
     pub subject: String,
     pub date: Timestamp,
     /// Opened messages are marked as done (IMAP `\Seen`) but stay in the list.
@@ -91,6 +93,7 @@ mod tests {
                 name: None,
                 email: email.into(),
             },
+            message_id: None,
             subject: String::new(),
             date,
             seen: false,
