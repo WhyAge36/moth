@@ -16,8 +16,8 @@ mod style;
 use iced::keyboard::{self, Key, key::Named};
 use iced::mouse::ScrollDelta;
 use iced::widget::{
-    Column, button, column, container, mouse_area, operation, rich_text, row, scrollable, space,
-    span, text, text_input,
+    Column, Space, button, column, container, mouse_area, operation, responsive, rich_text, row,
+    scrollable, space, span, text, text_input,
 };
 use std::collections::BTreeMap;
 use std::time::{Duration, Instant};
@@ -1463,54 +1463,82 @@ impl Moth {
         .into()
     }
 
+    /// The open mail in its own sheet, sized to fill the view, and below it,
+    /// on the window background, the other mail from the same sender, each
+    /// in a sheet of its own. Scrolling moves through all of them.
     fn reader(&self) -> Element<'_, Msg> {
-        let expand = row![
-            space::horizontal(),
-            icon_button(Icon::Expand, style::FAINT, Msg::ToggleExpand)
-        ];
-        let content: Element<'_, Msg> = match self.selected() {
-            None => container(text("No message selected").color(style::FAINT))
-                .center(Length::Fill)
-                .into(),
-            Some(message) => {
-                let mut page = column![message_view(message, 26.0)].spacing(20);
-                let others: Vec<&Message> = from_same_sender(message, &self.messages)
-                    .into_iter()
-                    .filter(|m| m.folder != Folder::Trash)
-                    .collect();
-                if !others.is_empty() {
-                    page = page.push(
-                        container(
-                            text(format!("More from {}", message.from.display()))
-                                .size(12)
-                                .font(style::text(Weight::Semibold))
-                                .color(style::FAINT),
-                        )
-                        .padding([16, 0]),
-                    );
-                    for other in others {
-                        page = page.push(
-                            container(message_view(other, 18.0))
-                                .padding(20)
-                                .width(Length::Fill)
-                                .style(style::card),
-                        );
-                    }
-                }
-                scrollable(container(page.padding(iced::Padding::new(28.0).top(4))).max_width(820))
-                    .direction(scrollable::Direction::Vertical(
-                        scrollable::Scrollbar::hidden(),
-                    ))
-                    .height(Length::Fill)
-                    .into()
-            }
+        let expand = || {
+            row![
+                space::horizontal(),
+                icon_button(Icon::Expand, style::FAINT, Msg::ToggleExpand)
+            ]
         };
-        container(column![expand, content])
+        let Some(message) = self.selected() else {
+            return container(column![
+                expand(),
+                container(text("No message selected").color(style::FAINT)).center(Length::Fill)
+            ])
             .padding(10)
             .width(Length::Fill)
             .height(Length::Fill)
             .style(style::pane)
-            .into()
+            .into();
+        };
+        let others: Vec<&Message> = from_same_sender(message, &self.messages)
+            .into_iter()
+            .filter(|m| m.folder != Folder::Trash)
+            // The same mail in another folder (say, sent to yourself) is
+            // not more mail.
+            .filter(|m| m.message_id.is_none() || m.message_id != message.message_id)
+            .collect();
+
+        responsive(move |size| {
+            // Leave the next sheet peeking in at the bottom, so it is clear
+            // there is more below.
+            let peek = if others.is_empty() { 0.0 } else { 120.0 };
+            let min_height = (size.height - peek).max(0.0);
+
+            let body = container(message_view(message, 26.0))
+                .padding(iced::Padding::new(18.0).top(0))
+                .max_width(820);
+            // A row is as tall as its tallest child: the zero-width space
+            // gives the sheet its minimum height.
+            let main = container(row![
+                Space::new().width(1).height(min_height),
+                column![expand(), body].width(Length::Fill),
+            ])
+            .padding(10)
+            .width(Length::Fill)
+            .style(style::pane);
+
+            let mut sheets = column![main].spacing(12);
+            if !others.is_empty() {
+                sheets = sheets.push(
+                    container(
+                        text(format!("More from {}", message.from.display()))
+                            .size(12)
+                            .font(style::text(Weight::Semibold))
+                            .color(style::FAINT),
+                    )
+                    .padding([4, 28]),
+                );
+                for other in &others {
+                    sheets = sheets.push(
+                        container(container(message_view(other, 18.0)).max_width(820))
+                            .padding(28)
+                            .width(Length::Fill)
+                            .style(style::pane),
+                    );
+                }
+            }
+            scrollable(sheets)
+                .direction(scrollable::Direction::Vertical(
+                    scrollable::Scrollbar::hidden(),
+                ))
+                .height(Length::Fill)
+                .into()
+        })
+        .into()
     }
 }
 
