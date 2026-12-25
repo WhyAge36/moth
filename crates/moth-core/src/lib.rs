@@ -6,6 +6,7 @@ pub mod config;
 pub mod drafts;
 pub mod imap;
 pub mod model;
+pub mod push;
 pub mod send;
 pub mod store;
 pub mod sync;

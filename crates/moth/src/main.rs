@@ -112,6 +112,8 @@ struct Moth {
     sending: bool,
     main_window: window::Id,
     composers: BTreeMap<window::Id, Composer>,
+    /// Accounts the server reported changes for while a sync was running.
+    remote_pending: std::collections::BTreeSet<String>,
 }
 
 /// Turns a stream of horizontal scroll events into at most one profile switch
@@ -187,6 +189,8 @@ enum Msg {
     /// Close the compose window without saving, and delete its saved draft.
     DiscardDraft(window::Id),
     DraftSaved(String, Result<(), String>),
+    /// The server says this account's mail changed, or it is time to look.
+    Remote(String),
     DraftLoaded(MessageId, Result<Draft, String>),
     TrafficLightsHidden(usize),
     Synced(String, Result<(), String>),
@@ -218,6 +222,7 @@ impl Moth {
             sending: false,
             main_window,
             composers: BTreeMap::new(),
+            remote_pending: Default::default(),
         };
 
         // A missing config is not an error: Moth shows demo mail until accounts
@@ -669,6 +674,14 @@ impl Moth {
                 }
                 Err(e) => self.status = Some(e),
             },
+            Msg::Remote(account) => {
+                // The running sync may have missed it: go again afterwards.
+                if self.syncing > 0 {
+                    self.remote_pending.insert(account);
+                } else {
+                    return self.sync(&account);
+                }
+            }
             Msg::DraftSaved(account, result) => {
                 if let Err(e) = result {
                     self.status = Some(format!("Drafts: {e}"));
@@ -978,6 +991,10 @@ impl Moth {
                 if self.selected.is_none() {
                     self.select_first();
                 }
+                if self.syncing == 0 && !self.remote_pending.is_empty() {
+                    let pending = std::mem::take(&mut self.remote_pending);
+                    return Task::batch(pending.iter().map(|a| self.sync(a)).collect::<Vec<_>>());
+                }
             }
         }
         Task::none()
@@ -1034,7 +1051,12 @@ impl Moth {
     }
 
     fn subscription(&self) -> Subscription<Msg> {
-        Subscription::batch([
+        let push: Vec<_> = self
+            .configs
+            .iter()
+            .map(|account| Subscription::run_with(Watched(account.clone()), watch))
+            .collect();
+        Subscription::batch(push.into_iter().chain([
             event::listen_with(|event, status, id| match (event, status) {
                 (iced::Event::Keyboard(e), event::Status::Ignored) => Some(Msg::Key(id, e)),
                 (iced::Event::Window(window::Event::FileDropped(path)), _) => {
@@ -1044,7 +1066,7 @@ impl Moth {
             }),
             window::open_events().map(Msg::WindowOpened),
             window::close_events().map(Msg::WindowClosed),
-        ])
+        ]))
     }
 
     fn view(&self, id: window::Id) -> Element<'_, Msg> {
@@ -1306,6 +1328,43 @@ impl Moth {
     }
 }
 
+/// How long a push connection idles before syncing anyway, which also picks
+/// up changes outside the inbox. Servers end IDLE after 29 minutes.
+const PUSH_TIMEOUT: Duration = Duration::from_secs(10 * 60);
+
+/// An account to watch; subscriptions are told apart by name and server.
+struct Watched(Account);
+
+impl std::hash::Hash for Watched {
+    fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
+        let a = &self.0;
+        (
+            &a.name,
+            &a.address,
+            &a.imap.host,
+            a.imap.port,
+            &a.folders.inbox,
+        )
+            .hash(state);
+    }
+}
+
+fn watch(watched: &Watched) -> impl iced::futures::Stream<Item = Msg> + use<> {
+    use iced::futures::SinkExt;
+
+    let account = watched.0.clone();
+    iced::stream::channel(1, async move |mut out| {
+        let name = account.name.clone();
+        let mut watcher = moth_core::push::Watcher::new(account);
+        loop {
+            watcher.next(PUSH_TIMEOUT).await;
+            if out.send(Msg::Remote(name.clone())).await.is_err() {
+                return;
+            }
+        }
+    })
+}
+
 fn sync_task(account: Account, recent_days: u32, store_path: std::path::PathBuf) -> Task<Msg> {
     let name = account.name.clone();
     Task::perform(
@@ -1493,6 +1552,7 @@ mod tests {
             sending: false,
             main_window: window::Id::unique(),
             composers: BTreeMap::new(),
+            remote_pending: Default::default(),
         };
         moth.reload();
         moth.select_first();

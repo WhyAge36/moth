@@ -4,7 +4,8 @@ A minimal, fast mail client for Linux and macOS. Rust, [iced](https://iced.rs), 
 
 Status: syncs the last `recent_days` of inbox, sent, drafts and bin over IMAP
 into a local SQLite store; reading, flagging and deleting are sent back to the
-server. New mail, replies and forwards are written in Markdown in their own
+server. New mail arrives within seconds over IMAP IDLE, and everything else
+is synced every ten minutes. New mail, replies and forwards are written in Markdown in their own
 window and sent over SMTP as plain text plus HTML, with attachments, and a copy
 is saved to Sent. Closing an unsent mail saves it to the server's drafts, which
 are listed at the top of Sent. Without a config it shows demo mail.
