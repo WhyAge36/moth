@@ -26,6 +26,7 @@ use iced::font::Weight;
 use iced::{Alignment, Element, Length, Size, Subscription, Task, Theme, window};
 use jiff::{Timestamp, ZonedDateTime, tz::TimeZone};
 use moth_core::actions::{self, Action, Change};
+use moth_core::drafts;
 use moth_core::model::{Folder, Message, MessageId, from_same_sender};
 use moth_core::send::{self, Attachment, Draft};
 use moth_core::store::Store;
@@ -183,6 +184,10 @@ enum Msg {
     ComposerRemoveAttachment(window::Id, usize),
     Attached(window::Id, Result<Vec<Attachment>, String>),
     FileDropped(window::Id, std::path::PathBuf),
+    /// Close the compose window without saving, and delete its saved draft.
+    DiscardDraft(window::Id),
+    DraftSaved(String, Result<(), String>),
+    DraftLoaded(MessageId, Result<Draft, String>),
     TrafficLightsHidden(usize),
     Synced(String, Result<(), String>),
     /// Result of sending a batch: per account, an error if it failed, and
@@ -314,6 +319,116 @@ impl Moth {
         (id, open.discard().chain(focus))
     }
 
+    fn is_draft(&self, id: MessageId) -> bool {
+        self.messages
+            .iter()
+            .any(|m| m.id == id && m.folder == Folder::Drafts)
+    }
+
+    /// Opens a saved draft in a compose window. The stored copy lacks
+    /// attachments, so it is loaded from the server.
+    fn edit_draft(&mut self, id: MessageId) -> Task<Msg> {
+        // Already open: nothing to do.
+        if self.composers.values().any(|c| c.source == Some(id)) {
+            return Task::none();
+        }
+        let server = self
+            .store
+            .as_ref()
+            .and_then(|s| s.locate(id).ok().flatten());
+        let account = server
+            .as_ref()
+            .and_then(|t| self.configs.iter().find(|a| a.name == t.account))
+            .cloned();
+        match (server, account) {
+            (Some(target), Some(account)) => Task::perform(
+                async move {
+                    drafts::load(&account, &target)
+                        .await
+                        .map_err(|e| format!("Could not open the draft: {e}"))
+                },
+                move |result| Msg::DraftLoaded(id, result),
+            ),
+            // Demo mode: build it from what is stored locally.
+            _ => {
+                let Some(m) = self.messages.iter().find(|m| m.id == id) else {
+                    return Task::none();
+                };
+                let draft = Draft {
+                    account: m.account.clone(),
+                    to: m
+                        .to
+                        .iter()
+                        .map(|a| a.email.as_str())
+                        .collect::<Vec<_>>()
+                        .join(", "),
+                    subject: m.subject.clone(),
+                    body: m.body.clone(),
+                    ..Draft::default()
+                };
+                self.update(Msg::DraftLoaded(id, Ok(draft)))
+            }
+        }
+    }
+
+    /// Saves a closed composer's draft to the server, replacing the draft it
+    /// was opened from. `None` if there is nothing to save, or in demo mode.
+    fn save_draft(&self, composer: &Composer) -> Option<Task<Msg>> {
+        let draft = composer.unsaved()?;
+        let account = self
+            .configs
+            .iter()
+            .find(|a| a.name == draft.account)?
+            .clone();
+        let replaces = composer
+            .source
+            .and_then(|id| self.store.as_ref()?.locate(id).ok().flatten());
+        let name = account.name.clone();
+        Some(Task::perform(
+            async move {
+                drafts::save(&account, &draft, replaces.as_ref())
+                    .await
+                    .map_err(|e| e.to_string())
+            },
+            move |result| Msg::DraftSaved(name.clone(), result),
+        ))
+    }
+
+    /// Deletes a saved draft locally at once and on the server.
+    fn discard_draft(&mut self, id: MessageId) -> Task<Msg> {
+        let target = self
+            .store
+            .as_ref()
+            .and_then(|s| s.locate(id).ok().flatten());
+        if let Some(store) = &mut self.store {
+            store.forget(id).ok();
+        }
+        if self.selected == Some(id) {
+            self.selected = self.neighbour_after_removal();
+        }
+        self.messages.retain(|m| m.id != id);
+        let Some(target) = target else {
+            return Task::none();
+        };
+        let Some(account) = self
+            .configs
+            .iter()
+            .find(|a| a.name == target.account)
+            .cloned()
+        else {
+            return Task::none();
+        };
+        let name = account.name.clone();
+        Task::perform(
+            async move {
+                drafts::discard(&account, &target)
+                    .await
+                    .map_err(|e| e.to_string())
+            },
+            move |result| Msg::DraftSaved(name.clone(), result),
+        )
+    }
+
     /// Fetches the attachments of a stored message, for forwarding. `None`
     /// in demo mode or when the message is not on a server.
     fn forward_attachments(
@@ -356,11 +471,13 @@ impl Moth {
                 }
                 _ => match self.folder {
                     Folder::Flagged => m.flagged && m.folder != Folder::Trash,
+                    // Drafts are listed at the top of Sent.
+                    Folder::Sent => matches!(m.folder, Folder::Sent | Folder::Drafts),
                     folder => m.folder == folder,
                 },
             })
             .collect();
-        list.sort_by_key(|m| std::cmp::Reverse(m.date));
+        list.sort_by_key(|m| (m.folder != Folder::Drafts, std::cmp::Reverse(m.date)));
         list
     }
 
@@ -535,7 +652,39 @@ impl Moth {
                 self.search = None;
                 self.select_first();
             }
-            Msg::Open(id) => return self.open(id),
+            Msg::Open(id) => {
+                if self.is_draft(id) {
+                    self.selected = Some(id);
+                    return self.edit_draft(id);
+                }
+                return self.open(id);
+            }
+            Msg::DraftLoaded(id, result) => match result {
+                Ok(draft) => {
+                    let (window, open) = self.open_composer_window(draft);
+                    if let Some(c) = self.composers.get_mut(&window) {
+                        c.source = Some(id);
+                    }
+                    return open;
+                }
+                Err(e) => self.status = Some(e),
+            },
+            Msg::DraftSaved(account, result) => {
+                if let Err(e) = result {
+                    self.status = Some(format!("Drafts: {e}"));
+                }
+                return self.sync(&account);
+            }
+            Msg::DiscardDraft(id) => {
+                let Some(c) = self.composers.get_mut(&id) else {
+                    return Task::none();
+                };
+                c.done = true;
+                let source = c.source;
+                let close = window::close(id);
+                let Some(source) = source else { return close };
+                return Task::batch([close, self.discard_draft(source)]);
+            }
             Msg::SearchStart => {
                 self.search.get_or_insert_default();
                 return operation::focus(SEARCH_ID);
@@ -564,6 +713,10 @@ impl Moth {
                     return Task::none();
                 }
                 let id = message.id;
+                // Drafts are thrown away, not kept in the bin.
+                if message.folder == Folder::Drafts {
+                    return self.discard_draft(id);
+                }
                 let next = self.neighbour_after_removal();
                 let task = self.change(id, Change::Delete);
                 self.selected = next;
@@ -674,11 +827,18 @@ impl Moth {
                 };
                 match result {
                     Ok(copy_error) => {
+                        c.done = true;
                         let account = c.draft.account.clone();
+                        let source = c.source;
                         if let Some(e) = copy_error {
                             self.status = Some(format!("Sent, but no copy saved to Sent: {e}"));
                         }
-                        return Task::batch([window::close(id), self.sync(&account)]);
+                        // Removing a sent draft syncs afterwards by itself.
+                        let after = match source {
+                            Some(draft) => self.discard_draft(draft),
+                            None => self.sync(&account),
+                        };
+                        return Task::batch([window::close(id), after]);
                     }
                     Err(e) => {
                         c.sending = false;
@@ -712,8 +872,9 @@ impl Moth {
             }
             Msg::Attached(id, result) => {
                 if let Some(c) = self.composers.get_mut(&id) {
-                    c.loading_attachments = false;
+                    let fetched = std::mem::take(&mut c.loading_attachments);
                     match result {
+                        Ok(attachments) if fetched => c.attachments_loaded(attachments),
                         Ok(attachments) => c.draft.attachments.extend(attachments),
                         Err(e) => c.error = Some(e),
                     }
@@ -728,9 +889,19 @@ impl Moth {
             }
             Msg::WindowClosed(id) => {
                 if id == self.main_window {
-                    return iced::exit();
+                    // Save what is still being written before quitting.
+                    let saves: Vec<_> = std::mem::take(&mut self.composers)
+                        .into_values()
+                        .filter_map(|c| self.save_draft(&c))
+                        .collect();
+                    return Task::batch(saves).chain(iced::exit());
                 }
-                self.composers.remove(&id);
+                if let Some(c) = self.composers.remove(&id)
+                    && let Some(save) = self.save_draft(&c)
+                {
+                    self.status = Some("Saving draft".into());
+                    return save;
+                }
             }
             Msg::ToggleExpand => self.expanded = !self.expanded,
             Msg::DragWindow(id) => return window::drag(id),
@@ -738,6 +909,10 @@ impl Moth {
             Msg::WindowOpened(id) => {
                 let hide =
                     window::run(id, macos::hide_traffic_lights).map(Msg::TrafficLightsHidden);
+                if screenshot::sent() && id == self.main_window {
+                    self.folder = Folder::Sent;
+                    self.select_first();
+                }
                 let shoot = if screenshot::compose() == (id != self.main_window) {
                     screenshot::after_open(id)
                 } else {
@@ -759,6 +934,10 @@ impl Moth {
             }
             #[cfg(not(target_os = "macos"))]
             Msg::WindowOpened(id) => {
+                if screenshot::sent() && id == self.main_window {
+                    self.folder = Folder::Sent;
+                    self.select_first();
+                }
                 let shoot = if screenshot::compose() == (id != self.main_window) {
                     screenshot::after_open(id)
                 } else {
@@ -822,6 +1001,10 @@ impl Moth {
         }
         let msg = match key.as_ref() {
             Key::Named(Named::Escape) if self.search.is_some() => Msg::SearchEnd,
+            Key::Named(Named::Enter) => match self.selected {
+                Some(id) if self.is_draft(id) => Msg::Open(id),
+                _ => return Task::none(),
+            },
             Key::Named(Named::Escape) if self.expanded => Msg::ToggleExpand,
             Key::Named(Named::ArrowDown) | Key::Character("j") => return self.move_selection(1),
             Key::Named(Named::ArrowUp) | Key::Character("k") => return self.move_selection(-1),
@@ -976,13 +1159,25 @@ impl Moth {
                 border: iced::Border::default().rounded(3),
                 ..container::Style::default()
             });
+        // A draft is from you: show who it is for, and mark it.
+        let draft = message.folder == Folder::Drafts;
+        let who = if draft {
+            match message.to.first() {
+                Some(to) => format!("To {}", to.display()),
+                None => "No recipient".into(),
+            }
+        } else {
+            message.from.display().to_owned()
+        };
+        let when = if draft {
+            text("Draft").size(12).color(style::ACCENT)
+        } else {
+            text(format_date(message.date)).size(12).color(style::FAINT)
+        };
         let content = column![
             row![
-                one_line(text(message.from.display()).size(14).font(sender_font)),
-                text(format_date(message.date))
-                    .size(12)
-                    .color(style::FAINT)
-                    .wrapping(text::Wrapping::None),
+                one_line(text(who).size(14).font(sender_font)),
+                when.wrapping(text::Wrapping::None),
             ]
             .spacing(8)
             .align_y(Alignment::Center),
@@ -1302,6 +1497,70 @@ mod tests {
         moth.reload();
         moth.select_first();
         moth
+    }
+
+    #[test]
+    fn drafts_are_listed_first_in_sent() {
+        let mut moth = moth_with_store();
+        let base = Message {
+            account: "iCloud".into(),
+            ..Message::default()
+        };
+        moth.messages = vec![
+            Message {
+                id: MessageId(10),
+                folder: Folder::Sent,
+                date: 300,
+                ..base.clone()
+            },
+            Message {
+                id: MessageId(11),
+                folder: Folder::Drafts,
+                date: 100,
+                ..base.clone()
+            },
+            Message {
+                id: MessageId(12),
+                folder: Folder::Inbox,
+                date: 400,
+                ..base
+            },
+        ];
+        moth.folder = Folder::Sent;
+        let ids: Vec<_> = moth.visible().iter().map(|m| m.id.0).collect();
+        assert_eq!(ids, [11, 10]);
+        moth.folder = Folder::Inbox;
+        let ids: Vec<_> = moth.visible().iter().map(|m| m.id.0).collect();
+        assert_eq!(ids, [12]);
+    }
+
+    #[test]
+    fn only_changed_drafts_are_saved() {
+        use compose::{Composer, Field};
+
+        // A new, empty mail and an untouched reply leave nothing behind.
+        assert!(Composer::new(Draft::new("iCloud")).unsaved().is_none());
+        let reply = Draft {
+            to: "zoe@example.ch".into(),
+            subject: "Re: Climbing?".into(),
+            body: "\n\nZoe wrote:\n> Saturday?".into(),
+            ..Draft::new("iCloud")
+        };
+        let mut composer = Composer::new(reply);
+        assert!(composer.unsaved().is_none());
+
+        // Attachments fetched for a forward are not an edit either.
+        composer.loading_attachments = true;
+        composer.attachments_loaded(vec![Attachment::new("a.pdf".into(), vec![1])]);
+        assert!(composer.unsaved().is_none());
+
+        composer.edit(Field::Subject("Re: Climbing on Saturday".into()));
+        let draft = composer.unsaved().expect("edited");
+        assert_eq!(draft.attachments.len(), 1);
+
+        // Sent or discarded: nothing to save.
+        composer.done = true;
+        assert!(composer.unsaved().is_none());
     }
 
     #[test]

@@ -18,6 +18,11 @@ pub fn compose() -> bool {
     cfg!(feature = "screenshot") && std::env::var_os("MOTH_SCREENSHOT_COMPOSE").is_some()
 }
 
+/// With `MOTH_SCREENSHOT_SENT` set, start in the Sent folder.
+pub fn sent() -> bool {
+    cfg!(feature = "screenshot") && std::env::var_os("MOTH_SCREENSHOT_SENT").is_some()
+}
+
 pub fn forward() -> bool {
     compose() && std::env::var("MOTH_SCREENSHOT_COMPOSE").is_ok_and(|v| v == "forward")
 }

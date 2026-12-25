@@ -6,6 +6,7 @@ use iced::widget::{
     button, column, container, mouse_area, row, rule, space, text, text_editor, text_input,
 };
 use iced::{Alignment, Element, Length, Size, window};
+use moth_core::model::MessageId;
 use moth_core::send::Draft;
 
 use crate::icons::Icon;
@@ -20,6 +21,14 @@ pub struct Composer {
     /// The original's attachments are being fetched (forwarding).
     pub loading_attachments: bool,
     pub error: Option<String>,
+    /// The saved draft this window was opened from, replaced on save and
+    /// removed once sent.
+    pub source: Option<MessageId>,
+    /// The draft as it was when the window opened, to tell whether there is
+    /// anything worth saving on close.
+    initial: Draft,
+    /// Sent or discarded: nothing to save on close.
+    pub done: bool,
 }
 
 #[derive(Debug, Clone)]
@@ -32,13 +41,29 @@ pub enum Field {
 
 impl Composer {
     pub fn new(draft: Draft) -> Self {
-        Self {
+        let mut composer = Self {
             body: text_editor::Content::with_text(&draft.body),
             show_cc: !draft.cc.is_empty(),
+            initial: Draft::default(),
             draft,
             sending: false,
             loading_attachments: false,
             error: None,
+            source: None,
+            done: false,
+        };
+        // Read back through the editor so its normalisation is no change.
+        composer.initial = composer.draft();
+        composer
+    }
+
+    /// When attachments arrive after opening, they are part of the starting
+    /// point, not an edit.
+    pub fn attachments_loaded(&mut self, attachments: Vec<moth_core::send::Attachment>) {
+        let untouched = self.draft() == self.initial;
+        self.draft.attachments.extend(attachments);
+        if untouched {
+            self.initial = self.draft();
         }
     }
 
@@ -58,6 +83,22 @@ impl Composer {
             body: self.body.text(),
             ..self.draft.clone()
         }
+    }
+
+    /// The draft to save when the window closes, if it changed and has
+    /// anything in it.
+    pub fn unsaved(&self) -> Option<Draft> {
+        if self.done || self.sending {
+            return None;
+        }
+        let draft = self.draft();
+        let empty = draft.to.trim().is_empty()
+            && draft.cc.trim().is_empty()
+            && draft.subject.trim().is_empty()
+            && draft.body.trim().is_empty()
+            && draft.attachments.is_empty();
+        let changed = draft != self.initial;
+        (changed && !empty).then_some(draft)
     }
 
     /// Which field gets the cursor when the window opens: the body for a
@@ -101,8 +142,13 @@ impl Composer {
             .style(style::ghost)
             .on_press(Msg::ComposerAttach(id));
 
+        let discard = button(Icon::Trash.view(16.0, style::MUTED))
+            .padding(6)
+            .style(style::ghost)
+            .on_press(Msg::DiscardDraft(id));
+
         let top = mouse_area(
-            row![from, space::horizontal(), attach, send]
+            row![from, space::horizontal(), discard, attach, send]
                 .spacing(6)
                 .height(crate::TOP_BAR)
                 .align_y(Alignment::Center),

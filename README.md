@@ -2,10 +2,12 @@
 
 A minimal, fast mail client for Linux and macOS. Rust, [iced](https://iced.rs), GPL-3.0-or-later.
 
-Status: syncs the last `recent_days` of inbox, sent and bin over IMAP into a
-local SQLite store; reading, flagging and deleting are sent back to the server.
-New mail, replies and forwards are sent over SMTP from their own window, and a
-copy is saved to Sent. Without a config it shows demo mail.
+Status: syncs the last `recent_days` of inbox, sent, drafts and bin over IMAP
+into a local SQLite store; reading, flagging and deleting are sent back to the
+server. New mail, replies and forwards are written in Markdown in their own
+window and sent over SMTP as plain text plus HTML, with attachments, and a copy
+is saved to Sent. Closing an unsent mail saves it to the server's drafts, which
+are listed at the top of Sent. Without a config it shows demo mail.
 
 ## Develop
 
@@ -48,8 +50,9 @@ Nix, write that file by hand (see `config.example.toml`) and check it with
 | `1`-`4` | inbox, sent, flagged, bin |
 | `[` / `]` | previous / next profile (or swipe sideways on the header or profile bar) |
 | `s` | flag |
-| `d`, `Delete` | move to the server's bin (the server empties it) |
+| `d`, `Delete` | move to the server's bin (the server empties it); drafts are deleted |
+| `Enter` | edit the selected draft |
 | `r` / `a` / `f` / `c` | reply / reply all / forward / new mail, each in its own window |
 | `Cmd`+`Enter` | send (in a compose window) |
-| `Esc`, `Cmd`+`W` | close the compose window (discards it) |
+| `Esc`, `Cmd`+`W` | close the compose window, saving it as a draft if changed |
 | `e` | reader full width |

@@ -151,12 +151,46 @@ impl Draft {
         }
     }
 
-    /// Builds the RFC 5322 message.
+    /// Builds the RFC 5322 message for sending. All addresses must be valid
+    /// and there must be a recipient.
     pub fn build(&self, account: &Account) -> Result<lettre::Message, SendError> {
         let to = parse_addresses(&self.to)?;
         if to.is_empty() {
             return Err(SendError::NoRecipient);
         }
+        let mut builder = self.headers(account)?;
+        for mailbox in to {
+            builder = builder.to(mailbox);
+        }
+        for mailbox in parse_addresses(&self.cc)? {
+            builder = builder.cc(mailbox);
+        }
+        self.with_body(builder)
+    }
+
+    /// Builds the message for saving as a draft: To and Cc are kept exactly
+    /// as typed, even when incomplete, and may be empty.
+    pub fn build_draft(&self, account: &Account) -> Result<lettre::Message, SendError> {
+        let sender: lettre::Address = account
+            .address
+            .parse()
+            .map_err(|_| SendError::Sender(account.name.clone()))?;
+        let mut builder = self.headers(account)?;
+        for (name, value) in [("To", &self.to), ("Cc", &self.cc)] {
+            if !value.trim().is_empty() {
+                builder = builder.raw_header(lettre::message::header::HeaderValue::new(
+                    lettre::message::header::HeaderName::new_from_ascii_str(name),
+                    value.trim().to_owned(),
+                ));
+            }
+        }
+        // A draft is never sent, but lettre wants an envelope.
+        let envelope = lettre::address::Envelope::new(Some(sender.clone()), vec![sender])
+            .map_err(|_| SendError::Sender(account.name.clone()))?;
+        self.with_body(builder.envelope(envelope))
+    }
+
+    fn headers(&self, account: &Account) -> Result<lettre::message::MessageBuilder, SendError> {
         let from = Mailbox::new(
             account.real_name.clone(),
             account
@@ -165,22 +199,22 @@ impl Draft {
                 .map_err(|_| SendError::Sender(account.name.clone()))?,
         );
         let domain = account.address.rsplit('@').next().unwrap_or("localhost");
-
         let mut builder = lettre::Message::builder()
             .from(from)
             .subject(self.subject.trim())
             .date_now()
             .message_id(Some(new_message_id(domain)));
-        for mailbox in to {
-            builder = builder.to(mailbox);
-        }
-        for mailbox in parse_addresses(&self.cc)? {
-            builder = builder.cc(mailbox);
-        }
         if let Some(id) = &self.in_reply_to {
             let id = format!("<{}>", id.trim_matches(['<', '>']));
             builder = builder.in_reply_to(id.clone()).references(id);
         }
+        Ok(builder)
+    }
+
+    fn with_body(
+        &self,
+        builder: lettre::message::MessageBuilder,
+    ) -> Result<lettre::Message, SendError> {
         let text =
             MultiPart::alternative_plain_html(self.body.clone(), markdown_to_html(&self.body));
         if self.attachments.is_empty() {
@@ -327,7 +361,7 @@ fn reply_recipients(original: &Message, me: &str) -> Vec<Address> {
 }
 
 /// Addresses as they are typed into a field: `Name <a@b.c>, d@e.f`.
-fn format_addresses(addresses: &[Address]) -> String {
+pub(crate) fn format_addresses(addresses: &[Address]) -> String {
     addresses
         .iter()
         .map(|a| match (&a.name, a.email.parse()) {
