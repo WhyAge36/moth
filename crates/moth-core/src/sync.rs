@@ -89,6 +89,10 @@ pub(crate) async fn resolve_folders(
             Folder::Trash,
             find(NameAttribute::Trash, &account.folders.trash),
         ),
+        (
+            Folder::Drafts,
+            find(NameAttribute::Drafts, &account.folders.drafts),
+        ),
     ])
 }
 
@@ -174,16 +178,20 @@ fn to_new_message(fetch: &async_imap::types::Fetch) -> Option<NewMessage> {
 
     let from = parsed
         .as_ref()
-        .and_then(|m| m.from())
-        .and_then(|list| list.first())
-        .map(|mb| Address {
-            name: mb.name().map(str::to_owned),
-            email: mb.address().unwrap_or_default().to_owned(),
+        .map(|m| addresses(m.from()))
+        .and_then(|list| list.into_iter().next())
+        .unwrap_or_default();
+    let list = |get: for<'a> fn(&'a mail_parser::Message<'a>) -> Option<mail_parser::AddressList<'a>>| {
+        parsed.as_ref().map(|m| addresses(get(m))).unwrap_or_default()
+    };
+    let attachments = parsed
+        .as_ref()
+        .map(|m| {
+            m.attachments()
+                .filter_map(|part| part.attachment_name().map(str::to_owned))
+                .collect()
         })
-        .unwrap_or(Address {
-            name: None,
-            email: String::new(),
-        });
+        .unwrap_or_default();
 
     let date = parsed
         .as_ref()
@@ -199,6 +207,10 @@ fn to_new_message(fetch: &async_imap::types::Fetch) -> Option<NewMessage> {
             .and_then(|m| m.message_id())
             .map(str::to_owned),
         from,
+        to: list(|m| m.to()),
+        cc: list(|m| m.cc()),
+        reply_to: list(|m| m.reply_to()),
+        attachments,
         subject: parsed
             .as_ref()
             .and_then(|m| m.subject())
@@ -213,6 +225,20 @@ fn to_new_message(fetch: &async_imap::types::Fetch) -> Option<NewMessage> {
             .map(|b| b.trim().to_owned())
             .unwrap_or_default(),
     })
+}
+
+fn addresses(list: Option<mail_parser::AddressList<'_>>) -> Vec<Address> {
+    list.map(|list| {
+        list.mailboxes()
+            .filter_map(|mb| {
+                Some(Address {
+                    name: mb.name().map(str::to_owned),
+                    email: mb.address()?.to_owned(),
+                })
+            })
+            .collect()
+    })
+    .unwrap_or_default()
 }
 
 fn uid_set(uids: &[u32]) -> String {

@@ -8,7 +8,9 @@ use rusqlite::{Connection, OptionalExtension, params};
 
 use crate::model::{Address, Folder, Message, MessageId};
 
-const SCHEMA_VERSION: i64 = 1;
+/// Version 2 added To, Cc, Reply-To and attachment names. The store is a
+/// cache of the server, so older versions are simply rebuilt.
+const SCHEMA_VERSION: i64 = 2;
 
 const SCHEMA: &str = "
 CREATE TABLE folders (
@@ -26,6 +28,10 @@ CREATE TABLE messages (
     message_id TEXT,
     from_name  TEXT,
     from_email TEXT NOT NULL,
+    to_addrs   TEXT NOT NULL,
+    cc_addrs   TEXT NOT NULL,
+    reply_to   TEXT NOT NULL,
+    attachments TEXT NOT NULL,
     subject    TEXT NOT NULL,
     date       INTEGER NOT NULL,
     seen       INTEGER NOT NULL,
@@ -56,10 +62,15 @@ pub struct Store {
 }
 
 /// A message as sync hands it to the store.
+#[derive(Debug, Clone, Default)]
 pub struct NewMessage {
     pub uid: u32,
     pub message_id: Option<String>,
     pub from: Address,
+    pub to: Vec<Address>,
+    pub cc: Vec<Address>,
+    pub reply_to: Vec<Address>,
+    pub attachments: Vec<String>,
     pub subject: String,
     pub date: i64,
     pub seen: bool,
@@ -83,6 +94,7 @@ pub fn role_name(folder: Folder) -> &'static str {
         Folder::Sent => "sent",
         Folder::Flagged => "flagged",
         Folder::Trash => "trash",
+        Folder::Drafts => "drafts",
     }
 }
 
@@ -122,6 +134,11 @@ impl Store {
         let version: i64 = conn.pragma_query_value(None, "user_version", |r| r.get(0))?;
         match version {
             0 => {
+                conn.execute_batch(SCHEMA)?;
+                conn.pragma_update(None, "user_version", SCHEMA_VERSION)?;
+            }
+            old if old < SCHEMA_VERSION => {
+                conn.execute_batch("DROP TABLE messages; DROP TABLE folders;")?;
                 conn.execute_batch(SCHEMA)?;
                 conn.pragma_update(None, "user_version", SCHEMA_VERSION)?;
             }
@@ -187,8 +204,9 @@ impl Store {
         {
             let mut stmt = tx.prepare(
                 "INSERT INTO messages
-                    (folder_id, uid, message_id, from_name, from_email, subject, date, seen, flagged, body)
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)
+                    (folder_id, uid, message_id, from_name, from_email, subject, date, seen, flagged, body,
+                     to_addrs, cc_addrs, reply_to, attachments)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14)
                  ON CONFLICT (folder_id, uid) DO UPDATE SET seen = excluded.seen, flagged = excluded.flagged",
             )?;
             for m in messages {
@@ -202,7 +220,11 @@ impl Store {
                     m.date,
                     m.seen,
                     m.flagged,
-                    m.body
+                    m.body,
+                    encode_addresses(&m.to),
+                    encode_addresses(&m.cc),
+                    encode_addresses(&m.reply_to),
+                    m.attachments.join("\n"),
                 ])?;
             }
         }
@@ -298,7 +320,8 @@ impl Store {
     pub fn messages(&self) -> Result<Vec<Message>, StoreError> {
         let mut stmt = self.conn.prepare(
             "SELECT m.id, f.account, f.role, m.from_name, m.from_email, m.subject, m.date,
-                    m.seen, m.flagged, m.body, m.message_id
+                    m.seen, m.flagged, m.body, m.message_id,
+                    m.to_addrs, m.cc_addrs, m.reply_to, m.attachments
              FROM messages m JOIN folders f ON f.id = m.folder_id
              ORDER BY m.date DESC",
         )?;
@@ -315,6 +338,14 @@ impl Store {
                         email: r.get(4)?,
                     },
                     message_id: r.get(10)?,
+                    to: decode_addresses(&r.get::<_, String>(11)?),
+                    cc: decode_addresses(&r.get::<_, String>(12)?),
+                    reply_to: decode_addresses(&r.get::<_, String>(13)?),
+                    attachments: r
+                        .get::<_, String>(14)?
+                        .lines()
+                        .map(str::to_owned)
+                        .collect(),
                     subject: r.get(5)?,
                     date: r.get(6)?,
                     seen: r.get(7)?,
@@ -336,6 +367,28 @@ impl Store {
     }
 }
 
+/// One address per line: `email<TAB>name`.
+fn encode_addresses(addresses: &[Address]) -> String {
+    addresses
+        .iter()
+        .map(|a| format!("{}\t{}", a.email, a.name.as_deref().unwrap_or_default()))
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
+fn decode_addresses(text: &str) -> Vec<Address> {
+    text.lines()
+        .filter(|l| !l.is_empty())
+        .map(|line| {
+            let (email, name) = line.split_once('\t').unwrap_or((line, ""));
+            Address {
+                email: email.to_owned(),
+                name: (!name.is_empty()).then(|| name.to_owned()),
+            }
+        })
+        .collect()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -353,6 +406,7 @@ mod tests {
             seen,
             flagged: false,
             body: String::new(),
+            ..NewMessage::default()
         }
     }
 

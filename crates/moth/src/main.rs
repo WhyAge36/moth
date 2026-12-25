@@ -163,6 +163,7 @@ enum Msg {
     ToggleFlag,
     Delete,
     Reply,
+    ReplyAll,
     Forward,
     Compose,
     ToggleExpand,
@@ -557,14 +558,20 @@ impl Moth {
                 return Task::batch(tasks);
             }
             Msg::Compose => return self.open_composer(Draft::new(&self.compose_account())),
-            Msg::Reply | Msg::Forward => {
+            Msg::Reply | Msg::ReplyAll | Msg::Forward => {
                 let Some(message) = self.selected() else {
                     return Task::none();
                 };
-                let draft = if matches!(msg, Msg::Reply) {
-                    Draft::reply(message, &message.account)
-                } else {
-                    Draft::forward(message, &message.account)
+                let me = self
+                    .configs
+                    .iter()
+                    .find(|a| a.name == message.account)
+                    .map_or("", |a| a.address.as_str());
+                let account = &message.account;
+                let draft = match msg {
+                    Msg::Reply => Draft::reply(message, account, me),
+                    Msg::ReplyAll => Draft::reply_all(message, account, me),
+                    _ => Draft::forward(message, account),
                 };
                 return self.open_composer(draft);
             }
@@ -727,6 +734,7 @@ impl Moth {
             Key::Character("/") => Msg::SearchStart,
             Key::Character("s") => Msg::ToggleFlag,
             Key::Character("r") => Msg::Reply,
+            Key::Character("a") => Msg::ReplyAll,
             Key::Character("f") => Msg::Forward,
             Key::Character("c") => Msg::Compose,
             Key::Character("e") => Msg::ToggleExpand,
@@ -797,7 +805,7 @@ impl Moth {
         .on_scroll(Msg::Swipe);
 
         let searching = self.search.as_ref().is_some_and(|q| !q.is_empty());
-        let folders = row(Folder::ALL.map(|folder| {
+        let folders = row(Folder::SIDEBAR.map(|folder| {
             let active = !searching && folder == self.folder;
             let color = if active { style::ACCENT } else { style::MUTED };
             icon_button(folder_icon(folder), color, Msg::Folder(folder))
@@ -942,6 +950,7 @@ impl Moth {
                     Msg::ToggleFlag
                 ),
                 action(Icon::Reply, style::MUTED, Msg::Reply),
+                action(Icon::ReplyAll, style::MUTED, Msg::ReplyAll),
                 action(Icon::Forward, style::MUTED, Msg::Forward),
                 action(Icon::Trash, style::MUTED, Msg::Delete),
             ]
@@ -1069,6 +1078,7 @@ fn folder_icon(folder: Folder) -> Icon {
         Folder::Sent => Icon::Sent,
         Folder::Flagged => Icon::Flag,
         Folder::Trash => Icon::Trash,
+        Folder::Drafts => Icon::Compose,
     }
 }
 
@@ -1138,6 +1148,7 @@ mod tests {
             seen: false,
             flagged: false,
             body: String::new(),
+            ..NewMessage::default()
         };
         store
             .insert(inbox, &[new(1, "older"), new(2, "newer")])

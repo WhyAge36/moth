@@ -10,16 +10,27 @@ pub type Timestamp = i64;
 /// The fixed set of folders Moth shows. There is no archive: mail stays in the
 /// inbox until it is deleted, and delete moves it to the server's trash folder.
 /// `Flagged` is a view over flagged mail rather than a folder on the server.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+/// Drafts have no icon of their own: they are listed at the top of Sent.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash)]
 pub enum Folder {
+    #[default]
     Inbox,
     Sent,
     Flagged,
     Trash,
+    Drafts,
 }
 
 impl Folder {
-    pub const ALL: [Folder; 4] = [Folder::Inbox, Folder::Sent, Folder::Flagged, Folder::Trash];
+    pub const ALL: [Folder; 5] = [
+        Folder::Inbox,
+        Folder::Sent,
+        Folder::Flagged,
+        Folder::Trash,
+        Folder::Drafts,
+    ];
+    /// The folders with an icon in the sidebar, in order.
+    pub const SIDEBAR: [Folder; 4] = [Folder::Inbox, Folder::Sent, Folder::Flagged, Folder::Trash];
 }
 
 /// Which accounts a profile shows. The first profile is always `All`.
@@ -29,10 +40,10 @@ pub enum Profile {
     Account(String),
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub struct MessageId(pub u64);
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct Address {
     pub name: Option<String>,
     pub email: String,
@@ -47,18 +58,24 @@ impl Address {
             .unwrap_or(&self.email)
     }
 
-    fn same_mailbox(&self, other: &Address) -> bool {
+    pub fn same_mailbox(&self, other: &Address) -> bool {
         self.email.eq_ignore_ascii_case(&other.email)
     }
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Default)]
 pub struct Message {
     pub id: MessageId,
     /// Name of the account (as in the config) this message belongs to.
     pub account: String,
     pub folder: Folder,
     pub from: Address,
+    pub to: Vec<Address>,
+    pub cc: Vec<Address>,
+    /// Where replies should go, if the sender asked for somewhere else.
+    pub reply_to: Vec<Address>,
+    /// File names of the attachments.
+    pub attachments: Vec<String>,
     /// The Message-ID header, without angle brackets.
     pub message_id: Option<String>,
     pub subject: String,
@@ -99,6 +116,7 @@ mod tests {
             seen: false,
             flagged: false,
             body: String::new(),
+            ..Message::default()
         }
     }
 

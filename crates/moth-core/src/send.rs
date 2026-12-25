@@ -11,7 +11,7 @@ use lettre::{AsyncSmtpTransport, AsyncTransport, Tokio1Executor};
 
 use crate::config::{Account, ConfigError, Security};
 use crate::imap::{self, ImapError};
-use crate::model::{Folder, Message};
+use crate::model::{Address, Folder, Message};
 use crate::sync::resolve_folders;
 
 #[derive(Debug, thiserror::Error)]
@@ -59,14 +59,35 @@ impl Draft {
         }
     }
 
-    pub fn reply(original: &Message, account: &str) -> Self {
+    /// A reply to the sender, or to the Reply-To address if there is one.
+    /// Replying to mail you sent yourself goes to its recipients again.
+    /// `me` is the sending account's address.
+    pub fn reply(original: &Message, account: &str, me: &str) -> Self {
         Self {
             account: account.to_owned(),
-            to: mailbox_text(original),
+            to: format_addresses(&reply_recipients(original, me)),
             subject: prefixed("Re:", &original.subject),
             body: format!("\n\n{}\n{}", attribution(original), quote(&original.body)),
             in_reply_to: original.message_id.clone(),
             ..Self::default()
+        }
+    }
+
+    /// Like [`Draft::reply`], with everyone else from To and Cc in Cc, minus
+    /// `me` and anyone already in To.
+    pub fn reply_all(original: &Message, account: &str, me: &str) -> Self {
+        let to = reply_recipients(original, me);
+        let mut cc: Vec<Address> = Vec::new();
+        for address in original.to.iter().chain(&original.cc) {
+            let taken = address.email.eq_ignore_ascii_case(me)
+                || to.iter().chain(&cc).any(|a| a.same_mailbox(address));
+            if !taken {
+                cc.push(address.clone());
+            }
+        }
+        Self {
+            cc: format_addresses(&cc),
+            ..Self::reply(original, account, me)
         }
     }
 
@@ -76,7 +97,7 @@ impl Draft {
             subject: prefixed("Fwd:", &original.subject),
             body: format!(
                 "\n\n---------- Forwarded message ----------\nFrom: {}\nDate: {}\nSubject: {}\n\n{}",
-                mailbox_text(original),
+                format_addresses(std::slice::from_ref(&original.from)),
                 format_date(original.date),
                 original.subject,
                 original.body
@@ -170,12 +191,27 @@ pub fn parse_addresses(text: &str) -> Result<Vec<Mailbox>, SendError> {
         .collect()
 }
 
-fn mailbox_text(message: &Message) -> String {
-    let mailboxes: Mailboxes = match (&message.from.name, message.from.email.parse()) {
-        (name, Ok(email)) => Mailbox::new(name.clone(), email).into(),
-        (_, Err(_)) => return message.from.email.clone(),
-    };
-    mailboxes.to_string()
+fn reply_recipients(original: &Message, me: &str) -> Vec<Address> {
+    if original.from.email.eq_ignore_ascii_case(me) && !original.to.is_empty() {
+        return original.to.clone();
+    }
+    if original.reply_to.is_empty() {
+        vec![original.from.clone()]
+    } else {
+        original.reply_to.clone()
+    }
+}
+
+/// Addresses as they are typed into a field: `Name <a@b.c>, d@e.f`.
+fn format_addresses(addresses: &[Address]) -> String {
+    addresses
+        .iter()
+        .map(|a| match (&a.name, a.email.parse()) {
+            (name, Ok(email)) => Mailboxes::from(Mailbox::new(name.clone(), email)).to_string(),
+            (_, Err(_)) => a.email.clone(),
+        })
+        .collect::<Vec<_>>()
+        .join(", ")
 }
 
 fn prefixed(prefix: &str, subject: &str) -> String {
@@ -270,12 +306,51 @@ mod tests {
             seen: true,
             flagged: false,
             body: "Saturday?\n\nZoe".into(),
+            ..Message::default()
+        }
+    }
+
+    fn addr(name: &str, email: &str) -> Address {
+        Address {
+            name: (!name.is_empty()).then(|| name.into()),
+            email: email.into(),
         }
     }
 
     #[test]
+    fn reply_honours_reply_to() {
+        let mut m = original();
+        m.reply_to = vec![addr("", "list@example.ch")];
+        assert_eq!(Draft::reply(&m, "iCloud", "me@example.ch").to, "list@example.ch");
+    }
+
+    #[test]
+    fn reply_to_own_mail_goes_to_its_recipients() {
+        let mut m = original();
+        m.from = addr("Me", "ME@example.ch");
+        m.to = vec![addr("Zoe Keller", "zoe@example.ch")];
+        let draft = Draft::reply(&m, "iCloud", "me@example.ch");
+        assert_eq!(draft.to, "Zoe Keller <zoe@example.ch>");
+    }
+
+    #[test]
+    fn reply_all_ccs_everyone_else_once() {
+        let mut m = original();
+        m.to = vec![addr("Me", "me@example.ch"), addr("Luca", "luca@example.ch")];
+        m.cc = vec![
+            addr("", "LUCA@example.ch"),
+            addr("Zoe Keller", "zoe@example.ch"),
+            addr("", "ana@example.ch"),
+        ];
+        let draft = Draft::reply_all(&m, "iCloud", "me@example.ch");
+        assert_eq!(draft.to, "Zoe Keller <zoe@example.ch>");
+        assert_eq!(draft.cc, "Luca <luca@example.ch>, ana@example.ch");
+        assert_eq!(draft.subject, "Re: Climbing?");
+    }
+
+    #[test]
     fn reply_addresses_sender_and_quotes() {
-        let draft = Draft::reply(&original(), "iCloud");
+        let draft = Draft::reply(&original(), "iCloud", "me@example.ch");
         assert_eq!(draft.to, "Zoe Keller <zoe@example.ch>");
         assert_eq!(draft.subject, "Re: Climbing?");
         assert!(
@@ -287,7 +362,10 @@ mod tests {
 
         let mut again = original();
         again.subject = "RE: Climbing?".into();
-        assert_eq!(Draft::reply(&again, "iCloud").subject, "RE: Climbing?");
+        assert_eq!(
+            Draft::reply(&again, "iCloud", "me@example.ch").subject,
+            "RE: Climbing?"
+        );
     }
 
     #[test]
@@ -301,7 +379,7 @@ mod tests {
 
     #[test]
     fn builds_headers() {
-        let mut draft = Draft::reply(&original(), "iCloud");
+        let mut draft = Draft::reply(&original(), "iCloud", "me@example.ch");
         draft.cc = "a@example.ch; B <b@example.ch>".into();
         let raw = String::from_utf8(draft.build(&account()).unwrap().formatted()).unwrap();
         assert!(raw.contains("From: Me <me@example.ch>"));

@@ -49,7 +49,7 @@ Nix, write that file by hand (see `config.example.toml`) and check it with
 | `[` / `]` | previous / next profile (or swipe sideways on the header or profile bar) |
 | `s` | flag |
 | `d`, `Delete` | move to the server's bin (the server empties it) |
-| `r` / `f` / `c` | reply / forward / new mail, each in its own window |
+| `r` / `a` / `f` / `c` | reply / reply all / forward / new mail, each in its own window |
 | `Cmd`+`Enter` | send (in a compose window) |
 | `Esc`, `Cmd`+`W` | close the compose window (discards it) |
 | `e` | reader full width |

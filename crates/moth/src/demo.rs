@@ -126,6 +126,7 @@ pub fn messages(accounts: &[String]) -> Vec<Message> {
                 seen,
                 flagged: folder == Folder::Flagged,
                 body: body.into(),
+                ..Message::default()
             },
         )
         .collect()
