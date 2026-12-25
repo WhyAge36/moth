@@ -1,0 +1,18 @@
+[package]
+name = "moth-core"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+serde.workspace = true
+toml.workspace = true
+thiserror.workspace = true
+async-imap = { version = "0.12.0", default-features = false, features = ["runtime-tokio"] }
+tokio = { version = "1.55.0", features = ["rt-multi-thread", "net", "macros", "time"] }
+tokio-rustls = { version = "0.26.6", default-features = false, features = ["aws-lc-rs", "logging", "tls12"] }
+webpki-roots = "1.0.12"
+futures = "0.3.34"
+rusqlite = { version = "0.44.0", features = ["bundled"] }
+mail-parser = "1.0.6"
+jiff = "1.1.1"

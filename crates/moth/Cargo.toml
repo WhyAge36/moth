@@ -1,0 +1,10 @@
+[package]
+name = "moth"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+moth-core.workspace = true
+iced = { version = "0.14", features = ["tokio", "svg"] }
+jiff = "1.1.1"
