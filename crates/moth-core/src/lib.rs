@@ -2,5 +2,6 @@
 //! the local store and sync.
 
 pub mod config;
+pub mod model;
 
 pub use config::{Account, Config, ConfigError};
