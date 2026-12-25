@@ -4,6 +4,7 @@
 //! reader pane. Mail is shown one item per message; the reader continues with
 //! the other mail from the same sender below the open one.
 
+mod compose;
 mod demo;
 mod icons;
 #[cfg(target_os = "macos")]
@@ -17,22 +18,26 @@ use iced::widget::{
     Column, button, column, container, mouse_area, operation, row, scrollable, space, text,
     text_input,
 };
+use std::collections::BTreeMap;
 use std::time::{Duration, Instant};
 
+use iced::event;
 use iced::font::Weight;
 use iced::{Alignment, Element, Length, Size, Subscription, Task, Theme, window};
 use jiff::{Timestamp, ZonedDateTime, tz::TimeZone};
 use moth_core::actions::{self, Action, Change};
 use moth_core::model::{Folder, Message, MessageId, from_same_sender};
+use moth_core::send::{self, Draft};
 use moth_core::store::Store;
 use moth_core::{Account, Config, sync};
 
+use compose::{Composer, Field};
 use icons::Icon;
 
 const SIDEBAR_WIDTH: f32 = 280.0;
 const SEARCH_ID: &str = "search";
 /// Height of the top row (profile title on the left, actions on the right).
-const TOP_BAR: f32 = 32.0;
+pub(crate) const TOP_BAR: f32 = 32.0;
 /// Horizontal scroll distance (in pixels) that counts as a profile swipe.
 const SWIPE_THRESHOLD: f32 = 140.0;
 /// A pause in scroll events this long ends a swipe gesture, including its
@@ -40,7 +45,7 @@ const SWIPE_THRESHOLD: f32 = 140.0;
 const SWIPE_END: Duration = Duration::from_millis(250);
 
 fn main() -> iced::Result {
-    iced::application(Moth::new, Moth::update, Moth::view)
+    iced::daemon(Moth::new, Moth::update, Moth::view)
         .title(Moth::title)
         .subscription(Moth::subscription)
         .theme(Theme::Dark)
@@ -49,11 +54,10 @@ fn main() -> iced::Result {
             text_color: style::TEXT,
         })
         .default_font(style::BODY)
-        .window(window_settings())
         .run()
 }
 
-fn window_settings() -> window::Settings {
+pub(crate) fn window_settings() -> window::Settings {
     let settings = window::Settings {
         size: Size::new(1180.0, 760.0),
         min_size: Some(Size::new(720.0, 420.0)),
@@ -105,6 +109,8 @@ struct Moth {
     outbox: Vec<Action>,
     /// A batch of `outbox` is on its way to the server.
     sending: bool,
+    main_window: window::Id,
+    composers: BTreeMap<window::Id, Composer>,
 }
 
 /// Turns a stream of horizontal scroll events into at most one profile switch
@@ -146,7 +152,7 @@ impl Swipe {
 
 #[derive(Debug, Clone)]
 enum Msg {
-    Key(keyboard::Event),
+    Key(window::Id, keyboard::Event),
     Profile(usize),
     Swipe(ScrollDelta),
     Folder(Folder),
@@ -160,8 +166,17 @@ enum Msg {
     Forward,
     Compose,
     ToggleExpand,
-    DragWindow,
+    DragWindow(window::Id),
     WindowOpened(window::Id),
+    WindowClosed(window::Id),
+    ComposerEdit(window::Id, Field),
+    ComposerShowCc(window::Id),
+    /// Switch the sending account to the next one.
+    ComposerAccount(window::Id),
+    Send(window::Id),
+    /// Ok carries the error from saving the copy to Sent, if that failed.
+    SendDone(window::Id, Result<Option<String>, String>),
+    CloseComposer(window::Id),
     TrafficLightsHidden(usize),
     Synced(String, Result<(), String>),
     /// Result of sending a batch: per account, an error if it failed, and
@@ -171,6 +186,8 @@ enum Msg {
 
 impl Moth {
     fn new() -> (Self, Task<Msg>) {
+        let (main_window, open) = window::open(window_settings());
+        let open: Task<Msg> = open.discard();
         let mut moth = Self {
             accounts: Vec::new(),
             store: None,
@@ -188,6 +205,8 @@ impl Moth {
             store_path: None,
             outbox: Vec::new(),
             sending: false,
+            main_window,
+            composers: BTreeMap::new(),
         };
 
         // A missing config is not an error: Moth shows demo mail until accounts
@@ -208,7 +227,7 @@ impl Moth {
             moth.accounts = vec!["iCloud".into(), "cyon".into()];
             moth.messages = demo::messages(&moth.accounts);
             moth.select_first();
-            return (moth, Task::none());
+            return (moth, open);
         };
 
         moth.accounts = config.accounts.iter().map(|a| a.name.clone()).collect();
@@ -216,14 +235,14 @@ impl Moth {
             Ok(path) => path,
             Err(e) => {
                 moth.status = Some(e.to_string());
-                return (moth, Task::none());
+                return (moth, open);
             }
         };
         match Store::open(&store_path) {
             Ok(store) => moth.store = Some(store),
             Err(e) => {
                 moth.status = Some(e.to_string());
-                return (moth, Task::none());
+                return (moth, open);
             }
         }
         moth.configs = config.accounts.clone();
@@ -241,7 +260,7 @@ impl Moth {
         });
         moth.syncing = config.accounts.len();
         moth.status = Some("Syncing".into());
-        (moth, Task::batch(tasks))
+        (moth, Task::batch(std::iter::once(open).chain(tasks)))
     }
 
     /// Re-reads all messages from the store, keeping the selection if it
@@ -260,8 +279,29 @@ impl Moth {
         }
     }
 
-    fn title(&self) -> String {
-        "Moth".into()
+    fn title(&self, id: window::Id) -> String {
+        match self.composers.get(&id) {
+            Some(c) if !c.draft.subject.trim().is_empty() => c.draft.subject.trim().to_owned(),
+            Some(_) => "New message".into(),
+            None => "Moth".into(),
+        }
+    }
+
+    /// The account new mail is sent from: the current profile's, else the
+    /// first one.
+    fn compose_account(&self) -> String {
+        match self.profile {
+            0 => self.accounts.first().cloned().unwrap_or_default(),
+            i => self.accounts[i - 1].clone(),
+        }
+    }
+
+    fn open_composer(&mut self, draft: Draft) -> Task<Msg> {
+        let composer = Composer::new(draft);
+        let (id, open) = window::open(compose::window_settings());
+        let focus = iced::widget::operation::focus(composer.first_field(id));
+        self.composers.insert(id, composer);
+        open.discard().chain(focus)
     }
 
     fn profile_name(&self) -> &str {
@@ -435,7 +475,26 @@ impl Moth {
 
     fn update(&mut self, msg: Msg) -> Task<Msg> {
         match msg {
-            Msg::Key(event) => return self.key(event),
+            Msg::Key(id, event) => {
+                if let keyboard::Event::KeyPressed { key, modifiers, .. } = &event
+                    && modifiers.command()
+                    && key.as_ref() == Key::Character("w")
+                {
+                    return window::close(id);
+                }
+                if id == self.main_window {
+                    return self.key(event);
+                }
+                if let keyboard::Event::KeyPressed { key, modifiers, .. } = &event {
+                    match key.as_ref() {
+                        Key::Named(Named::Enter) if modifiers.command() => {
+                            return self.update(Msg::Send(id));
+                        }
+                        Key::Named(Named::Escape) => return window::close(id),
+                        _ => {}
+                    }
+                }
+            }
             Msg::Profile(i) => self.switch_profile(i),
             Msg::Swipe(delta) => {
                 if let Some(step) = self.swipe.feed(delta, Instant::now()) {
@@ -497,18 +556,126 @@ impl Moth {
                 tasks.push(self.send());
                 return Task::batch(tasks);
             }
-            // Compose, reply and forward will open the compose window.
-            Msg::Reply | Msg::Forward | Msg::Compose => {}
+            Msg::Compose => return self.open_composer(Draft::new(&self.compose_account())),
+            Msg::Reply | Msg::Forward => {
+                let Some(message) = self.selected() else {
+                    return Task::none();
+                };
+                let draft = if matches!(msg, Msg::Reply) {
+                    Draft::reply(message, &message.account)
+                } else {
+                    Draft::forward(message, &message.account)
+                };
+                return self.open_composer(draft);
+            }
+            Msg::ComposerEdit(id, field) => {
+                if let Some(c) = self.composers.get_mut(&id) {
+                    c.edit(field);
+                }
+            }
+            Msg::ComposerShowCc(id) => {
+                if let Some(c) = self.composers.get_mut(&id) {
+                    c.show_cc = true;
+                    return iced::widget::operation::focus(compose::field_id(id, "cc"));
+                }
+            }
+            Msg::ComposerAccount(id) => {
+                let accounts = &self.accounts;
+                if let Some(c) = self.composers.get_mut(&id) {
+                    let i = accounts.iter().position(|a| *a == c.draft.account);
+                    let next = i.map_or(0, |i| (i + 1) % accounts.len());
+                    if let Some(name) = accounts.get(next) {
+                        c.draft.account = name.clone();
+                    }
+                }
+            }
+            Msg::Send(id) => {
+                let Some(c) = self.composers.get_mut(&id) else {
+                    return Task::none();
+                };
+                if c.sending {
+                    return Task::none();
+                }
+                let draft = c.draft();
+                let Some(account) = self.configs.iter().find(|a| a.name == draft.account) else {
+                    c.error = Some("Demo mode: configure an account to send mail.".into());
+                    return Task::none();
+                };
+                // Check the addresses before going to the network.
+                if let Err(e) = draft.build(account) {
+                    c.error = Some(e.to_string());
+                    return Task::none();
+                }
+                c.sending = true;
+                c.error = None;
+                let account = account.clone();
+                return Task::perform(
+                    async move {
+                        send::send(&account, &draft)
+                            .await
+                            .map(|sent| sent.copy_error)
+                            .map_err(|e| e.to_string())
+                    },
+                    move |result| Msg::SendDone(id, result),
+                );
+            }
+            Msg::SendDone(id, result) => {
+                let Some(c) = self.composers.get_mut(&id) else {
+                    return Task::none();
+                };
+                match result {
+                    Ok(copy_error) => {
+                        let account = c.draft.account.clone();
+                        if let Some(e) = copy_error {
+                            self.status = Some(format!("Sent, but no copy saved to Sent: {e}"));
+                        }
+                        return Task::batch([window::close(id), self.sync(&account)]);
+                    }
+                    Err(e) => {
+                        c.sending = false;
+                        c.error = Some(e);
+                    }
+                }
+            }
+            Msg::CloseComposer(id) => return window::close(id),
+            Msg::WindowClosed(id) => {
+                if id == self.main_window {
+                    return iced::exit();
+                }
+                self.composers.remove(&id);
+            }
             Msg::ToggleExpand => self.expanded = !self.expanded,
-            Msg::DragWindow => return window::latest().and_then(window::drag),
+            Msg::DragWindow(id) => return window::drag(id),
             #[cfg(target_os = "macos")]
             Msg::WindowOpened(id) => {
                 let hide =
                     window::run(id, macos::hide_traffic_lights).map(Msg::TrafficLightsHidden);
-                return Task::batch([hide, screenshot::after_open(id)]);
+                let shoot = if screenshot::compose() == (id != self.main_window) {
+                    screenshot::after_open(id)
+                } else {
+                    Task::none()
+                };
+                let reply = if screenshot::compose() && id == self.main_window {
+                    self.update(Msg::Reply)
+                } else {
+                    Task::none()
+                };
+                return Task::batch([hide, shoot, reply]);
             }
             #[cfg(not(target_os = "macos"))]
-            Msg::WindowOpened(id) => return screenshot::after_open(id),
+            Msg::WindowOpened(id) => {
+                let shoot = if screenshot::compose() == (id != self.main_window) {
+                    screenshot::after_open(id)
+                } else {
+                    Task::none()
+                };
+                let reply = if screenshot::compose() && id == self.main_window {
+                    self.update(Msg::Reply)
+                } else {
+                    Task::none()
+                };
+                return Task::batch([shoot, reply]);
+            }
             Msg::TrafficLightsHidden(count) => {
                 if count != 3 {
                     eprintln!("moth: hid {count} of 3 window buttons");
@@ -582,12 +749,23 @@ impl Moth {
 
     fn subscription(&self) -> Subscription<Msg> {
         Subscription::batch([
-            keyboard::listen().map(Msg::Key),
+            event::listen_with(|event, status, id| match (event, status) {
+                (iced::Event::Keyboard(e), event::Status::Ignored) => Some(Msg::Key(id, e)),
+                _ => None,
+            }),
             window::open_events().map(Msg::WindowOpened),
+            window::close_events().map(Msg::WindowClosed),
         ])
     }
 
-    fn view(&self) -> Element<'_, Msg> {
+    fn view(&self, id: window::Id) -> Element<'_, Msg> {
+        if let Some(composer) = self.composers.get(&id) {
+            return composer.view(id, self.configs.len() > 1);
+        }
+        self.main_view()
+    }
+
+    fn main_view(&self) -> Element<'_, Msg> {
         let reader = column![self.toolbar(), self.reader()].spacing(4);
         let body: Element<'_, Msg> = if self.expanded {
             reader.into()
@@ -615,7 +793,7 @@ impl Moth {
             .align_y(Alignment::Center)
             .padding([0, 4]),
         )
-        .on_press(Msg::DragWindow)
+        .on_press(Msg::DragWindow(self.main_window))
         .on_scroll(Msg::Swipe);
 
         let searching = self.search.as_ref().is_some_and(|q| !q.is_empty());
@@ -771,7 +949,7 @@ impl Moth {
             .height(TOP_BAR)
             .align_y(Alignment::Center),
         )
-        .on_press(Msg::DragWindow)
+        .on_press(Msg::DragWindow(self.main_window))
         .into()
     }
 
@@ -996,6 +1174,8 @@ mod tests {
             store_path: None,
             outbox: Vec::new(),
             sending: false,
+            main_window: window::Id::unique(),
+            composers: BTreeMap::new(),
         };
         moth.reload();
         moth.select_first();

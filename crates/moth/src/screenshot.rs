@@ -11,6 +11,12 @@ pub fn after_open(_id: window::Id) -> Task<Msg> {
     Task::none()
 }
 
+/// With `MOTH_SCREENSHOT_COMPOSE=1`, open a reply at startup and capture that
+/// window instead of the main one.
+pub fn compose() -> bool {
+    cfg!(feature = "screenshot") && std::env::var_os("MOTH_SCREENSHOT_COMPOSE").is_some()
+}
+
 #[cfg(feature = "screenshot")]
 pub fn after_open(id: window::Id) -> Task<Msg> {
     let Some(path) = std::env::var_os("MOTH_SCREENSHOT") else {

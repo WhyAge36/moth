@@ -4,7 +4,8 @@ A minimal, fast mail client for Linux and macOS. Rust, [iced](https://iced.rs), 
 
 Status: syncs the last `recent_days` of inbox, sent and bin over IMAP into a
 local SQLite store; reading, flagging and deleting are sent back to the server.
-Sending mail is not implemented yet. Without a config it shows demo mail.
+New mail, replies and forwards are sent over SMTP from their own window, and a
+copy is saved to Sent. Without a config it shows demo mail.
 
 ## Develop
 
@@ -48,5 +49,7 @@ Nix, write that file by hand (see `config.example.toml`) and check it with
 | `[` / `]` | previous / next profile (or swipe sideways on the header or profile bar) |
 | `s` | flag |
 | `d`, `Delete` | move to the server's bin (the server empties it) |
-| `r` / `f` / `c` | reply / forward / compose (not implemented yet) |
+| `r` / `f` / `c` | reply / forward / new mail, each in its own window |
+| `Cmd`+`Enter` | send (in a compose window) |
+| `Esc`, `Cmd`+`W` | close the compose window (discards it) |
 | `e` | reader full width |

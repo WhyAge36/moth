@@ -1,7 +1,7 @@
 //! Moth's visual identity: near-black, quiet greys, one accent.
 
 use iced::font::Weight;
-use iced::widget::{button, container, text_input};
+use iced::widget::{button, container, rule, text_editor, text_input};
 use iced::{Background, Border, Color, Font, Theme, color};
 
 pub const WINDOW: Color = color!(0x0c0c0c);
@@ -12,6 +12,7 @@ pub const TEXT: Color = color!(0xededed);
 pub const MUTED: Color = color!(0x8a8a8a);
 pub const FAINT: Color = color!(0x4a4a4a);
 pub const ACCENT: Color = color!(0x3ec6ff);
+pub const ERROR: Color = color!(0xff6b6b);
 
 pub const RADIUS: f32 = 12.0;
 /// Background of the cards for further mail from the same sender.
@@ -106,5 +107,52 @@ pub fn search(_theme: &Theme, status: text_input::Status) -> text_input::Style {
         placeholder: FAINT,
         value: TEXT,
         selection: Color { a: 0.35, ..ACCENT },
+    }
+}
+
+/// The one filled button: the accent colour, for Send.
+pub fn primary(_theme: &Theme, status: button::Status) -> button::Style {
+    let background = match status {
+        button::Status::Hovered | button::Status::Pressed => Color { a: 0.85, ..ACCENT },
+        button::Status::Disabled => Color { a: 0.4, ..ACCENT },
+        button::Status::Active => ACCENT,
+    };
+    button::Style {
+        background: Some(background.into()),
+        text_color: WINDOW,
+        border: Border::default().rounded(8),
+        ..button::Style::default()
+    }
+}
+
+/// A text field without its own box: the compose fields sit on the pane,
+/// separated by thin lines.
+pub fn bare_input(_theme: &Theme, _status: text_input::Status) -> text_input::Style {
+    text_input::Style {
+        background: Background::Color(Color::TRANSPARENT),
+        border: Border::default(),
+        icon: MUTED,
+        placeholder: FAINT,
+        value: TEXT,
+        selection: Color { a: 0.35, ..ACCENT },
+    }
+}
+
+pub fn bare_editor(_theme: &Theme, _status: text_editor::Status) -> text_editor::Style {
+    text_editor::Style {
+        background: Background::Color(Color::TRANSPARENT),
+        border: Border::default(),
+        placeholder: FAINT,
+        value: TEXT,
+        selection: Color { a: 0.35, ..ACCENT },
+    }
+}
+
+pub fn divider(_theme: &Theme) -> rule::Style {
+    rule::Style {
+        color: SELECTED,
+        radius: 0.0.into(),
+        fill_mode: rule::FillMode::Full,
+        snap: true,
     }
 }
