@@ -23,6 +23,18 @@ pub fn sent() -> bool {
     cfg!(feature = "screenshot") && std::env::var_os("MOTH_SCREENSHOT_SENT").is_some()
 }
 
+/// `MOTH_SCREENSHOT_COMPOSE=complete:<text>`: a new mail with `<text>` typed
+/// into To, to show address completion.
+pub fn complete() -> Option<String> {
+    if !compose() {
+        return None;
+    }
+    std::env::var("MOTH_SCREENSHOT_COMPOSE")
+        .ok()?
+        .strip_prefix("complete:")
+        .map(str::to_owned)
+}
+
 pub fn forward() -> bool {
     compose() && std::env::var("MOTH_SCREENSHOT_COMPOSE").is_ok_and(|v| v == "forward")
 }

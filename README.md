@@ -51,9 +51,12 @@ Nix, write that file by hand (see `config.example.toml`) and check it with
 | `1`-`4` | inbox, sent, flagged, bin |
 | `[` / `]` | previous / next profile (or swipe sideways on the header or profile bar) |
 | `s` | flag |
+| `u` | mark unread (or read again) |
+| `z` | undo the last delete |
 | `d`, `Delete` | move to the server's bin (the server empties it); drafts are deleted |
 | `Enter` | edit the selected draft |
 | `r` / `a` / `f` / `c` | reply / reply all / forward / new mail, each in its own window |
 | `Cmd`+`Enter` | send (in a compose window) |
+| `Tab` | take the first address suggestion (in To or Cc) |
 | `Esc`, `Cmd`+`W` | close the compose window, saving it as a draft if changed |
 | `e` | reader full width |

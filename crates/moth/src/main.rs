@@ -113,6 +113,8 @@ struct Moth {
     sending: bool,
     main_window: window::Id,
     composers: BTreeMap<window::Id, Composer>,
+    /// Addresses to complete in compose, best first.
+    contacts: Vec<moth_core::model::Address>,
     /// The last deleted mail, for undo: account, Message-ID and folder.
     last_delete: Option<(String, String, Folder)>,
     /// Accounts the server reported changes for while a sync was running.
@@ -192,6 +194,8 @@ enum Msg {
     /// Close the compose window without saving, and delete its saved draft.
     DiscardDraft(window::Id),
     DraftSaved(String, Result<(), String>),
+    /// Take the nth address suggestion in this compose window.
+    ComposerComplete(window::Id, usize),
     /// Mark the selected mail unread, or read again.
     ToggleSeen,
     /// Bring the last deleted mail back from the bin.
@@ -236,6 +240,7 @@ impl Moth {
             composers: BTreeMap::new(),
             remote_pending: Default::default(),
             last_delete: None,
+            contacts: Vec::new(),
         };
 
         // A missing config is not an error: Moth shows demo mail until accounts
@@ -300,6 +305,8 @@ impl Moth {
             Ok(messages) => self.messages = messages,
             Err(e) => self.status = Some(e.to_string()),
         }
+        let me: Vec<&str> = self.configs.iter().map(|a| a.address.as_str()).collect();
+        self.contacts = moth_core::model::contacts(&self.messages, &me);
         if self
             .selected
             .is_some_and(|id| !self.messages.iter().any(|m| m.id == id))
@@ -335,6 +342,24 @@ impl Moth {
         let focus = iced::widget::operation::focus(composer.first_field(id));
         self.composers.insert(id, composer);
         (id, open.discard().chain(focus))
+    }
+
+    /// Opens the compose window that screenshot mode asked for.
+    fn screenshot_compose(&mut self) -> Task<Msg> {
+        if let Some(typed) = screenshot::complete() {
+            let (id, open) = self.open_composer_window(Draft::new(&self.compose_account()));
+            if let Some(c) = self.composers.get_mut(&id) {
+                c.edit(compose::Field::To(typed));
+            }
+            return open;
+        }
+        if screenshot::forward()
+            && let Some(m) = self.messages.iter().find(|m| !m.attachments.is_empty())
+        {
+            self.selected = Some(m.id);
+            return self.update(Msg::Forward);
+        }
+        self.update(Msg::Reply)
     }
 
     fn is_draft(&self, id: MessageId) -> bool {
@@ -659,6 +684,9 @@ impl Moth {
                             return self.update(Msg::Send(id));
                         }
                         Key::Named(Named::Escape) => return window::close(id),
+                        Key::Named(Named::Tab) => {
+                            return self.update(Msg::ComposerComplete(id, 0));
+                        }
                         _ => {}
                     }
                 }
@@ -691,6 +719,28 @@ impl Moth {
                 }
                 Err(e) => self.status = Some(e),
             },
+            Msg::ComposerComplete(id, index) => {
+                let Some(c) = self.composers.get_mut(&id) else {
+                    return Task::none();
+                };
+                let Some(address) = c
+                    .suggestions(&self.contacts)
+                    .get(index)
+                    .map(|a| (*a).clone())
+                else {
+                    return Task::none();
+                };
+                let field = match c.complete(&address) {
+                    Some(compose::Recipients::To) => "to",
+                    Some(compose::Recipients::Cc) => "cc",
+                    None => return Task::none(),
+                };
+                let field = compose::field_id(id, field);
+                return Task::batch([
+                    iced::widget::operation::focus(field.clone()),
+                    iced::widget::operation::move_cursor_to_end(field),
+                ]);
+            }
             Msg::ToggleSeen => {
                 if let Some(m) = self.selected() {
                     let (id, seen) = (m.id, m.seen);
@@ -1031,14 +1081,7 @@ impl Moth {
                     Task::none()
                 };
                 let reply = if screenshot::compose() && id == self.main_window {
-                    if screenshot::forward()
-                        && let Some(m) = self.messages.iter().find(|m| !m.attachments.is_empty())
-                    {
-                        self.selected = Some(m.id);
-                        self.update(Msg::Forward)
-                    } else {
-                        self.update(Msg::Reply)
-                    }
+                    self.screenshot_compose()
                 } else {
                     Task::none()
                 };
@@ -1056,14 +1099,7 @@ impl Moth {
                     Task::none()
                 };
                 let reply = if screenshot::compose() && id == self.main_window {
-                    if screenshot::forward()
-                        && let Some(m) = self.messages.iter().find(|m| !m.attachments.is_empty())
-                    {
-                        self.selected = Some(m.id);
-                        self.update(Msg::Forward)
-                    } else {
-                        self.update(Msg::Reply)
-                    }
+                    self.screenshot_compose()
                 } else {
                     Task::none()
                 };
@@ -1172,7 +1208,7 @@ impl Moth {
 
     fn view(&self, id: window::Id) -> Element<'_, Msg> {
         if let Some(composer) = self.composers.get(&id) {
-            return composer.view(id, self.configs.len() > 1);
+            return composer.view(id, self.configs.len() > 1, &self.contacts);
         }
         self.main_view()
     }
@@ -1732,10 +1768,42 @@ mod tests {
             composers: BTreeMap::new(),
             remote_pending: Default::default(),
             last_delete: None,
+            contacts: Vec::new(),
         };
         moth.reload();
         moth.select_first();
         moth
+    }
+
+    #[test]
+    fn completion_replaces_only_the_typed_address() {
+        use compose::{Composer, Field, Recipients};
+        use moth_core::model::Address;
+
+        let contacts = vec![
+            Address {
+                name: Some("Zoe Keller".into()),
+                email: "zoe@example.ch".into(),
+            },
+            Address {
+                name: None,
+                email: "luca@example.ch".into(),
+            },
+        ];
+        let mut c = Composer::new(Draft::new("iCloud"));
+        c.edit(Field::To("luca@example.ch, ke".into()));
+        let found = c.suggestions(&contacts);
+        assert_eq!(found.len(), 1);
+        let zoe = found[0].clone();
+        assert_eq!(c.complete(&zoe), Some(Recipients::To));
+        assert_eq!(c.draft.to, "luca@example.ch, Zoe Keller <zoe@example.ch>, ");
+
+        // Once in the field, an address is not suggested again.
+        c.edit(Field::To(format!("{}zo", c.draft.to)));
+        assert!(c.suggestions(&contacts).is_empty());
+        // Typing elsewhere ends completion.
+        c.edit(Field::Subject("Hi".into()));
+        assert_eq!(c.complete(&zoe), None);
     }
 
     #[test]

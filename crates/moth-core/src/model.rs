@@ -97,6 +97,78 @@ pub fn from_same_sender<'a>(message: &Message, messages: &'a [Message]) -> Vec<&
     found
 }
 
+/// Everyone you have mail with, best first: people you wrote to count
+/// three times, people who wrote to you once; ties go to the more recent.
+/// `me` are your own addresses, which are left out, as are automated senders.
+pub fn contacts(messages: &[Message], me: &[&str]) -> Vec<Address> {
+    use std::collections::HashMap;
+
+    let mut seen: HashMap<String, (Address, u32, Timestamp)> = HashMap::new();
+    let mut add = |address: &Address, weight: u32, date: Timestamp| {
+        let key = address.email.to_lowercase();
+        if key.is_empty() || me.iter().any(|m| m.eq_ignore_ascii_case(&key)) || automated(&key) {
+            return;
+        }
+        let entry = seen
+            .entry(key)
+            .or_insert_with(|| (address.clone(), 0, date));
+        entry.1 += weight;
+        if date >= entry.2 {
+            entry.2 = date;
+            if address.name.is_some() {
+                entry.0.name = address.name.clone();
+            }
+        }
+    };
+    for m in messages {
+        if matches!(m.folder, Folder::Sent | Folder::Drafts) {
+            for a in m.to.iter().chain(&m.cc) {
+                add(a, 3, m.date);
+            }
+        } else if m.folder != Folder::Trash {
+            add(&m.from, 1, m.date);
+        }
+    }
+    let mut list: Vec<_> = seen.into_values().collect();
+    list.sort_by(|a, b| b.1.cmp(&a.1).then(b.2.cmp(&a.2)));
+    list.into_iter().map(|(address, _, _)| address).collect()
+}
+
+fn automated(email: &str) -> bool {
+    let local = email.split('@').next().unwrap_or_default();
+    [
+        "noreply",
+        "no-reply",
+        "donotreply",
+        "do-not-reply",
+        "mailer-daemon",
+        "postmaster",
+        "bounce",
+    ]
+    .iter()
+    .any(|p| local.contains(p))
+}
+
+/// Up to `limit` contacts matching what is being typed: the start of the
+/// address, or the start of a word in the name. Case does not matter.
+pub fn suggest<'a>(contacts: &'a [Address], typed: &str, limit: usize) -> Vec<&'a Address> {
+    let typed = typed.trim().to_lowercase();
+    if typed.chars().count() < 2 {
+        return Vec::new();
+    }
+    contacts
+        .iter()
+        .filter(|c| {
+            c.email.to_lowercase().starts_with(&typed)
+                || c.name.as_deref().is_some_and(|n| {
+                    let n = n.to_lowercase();
+                    n.starts_with(&typed) || n.split_whitespace().any(|w| w.starts_with(&typed))
+                })
+        })
+        .take(limit)
+        .collect()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -118,6 +190,58 @@ mod tests {
             body: String::new(),
             ..Message::default()
         }
+    }
+
+    #[test]
+    fn contacts_rank_people_you_write_to_first() {
+        let person = |name: &str, email: &str| Address {
+            name: (!name.is_empty()).then(|| name.into()),
+            email: email.into(),
+        };
+        let messages = [
+            Message {
+                folder: Folder::Inbox,
+                from: person("Shop", "news@shop.ch"),
+                date: 5,
+                ..Message::default()
+            },
+            Message {
+                folder: Folder::Inbox,
+                from: person("Shop", "news@shop.ch"),
+                date: 6,
+                ..Message::default()
+            },
+            Message {
+                folder: Folder::Inbox,
+                from: person("", "noreply@bank.ch"),
+                date: 7,
+                ..Message::default()
+            },
+            Message {
+                folder: Folder::Sent,
+                to: vec![
+                    person("Zoe Keller", "Zoe@example.ch"),
+                    person("Me", "me@x.ch"),
+                ],
+                date: 1,
+                ..Message::default()
+            },
+        ];
+        let list = contacts(&messages, &["ME@x.ch"]);
+        let emails: Vec<_> = list.iter().map(|a| a.email.as_str()).collect();
+        assert_eq!(emails, ["Zoe@example.ch", "news@shop.ch"]);
+
+        assert_eq!(suggest(&list, "kel", 5)[0].email, "Zoe@example.ch");
+        assert_eq!(suggest(&list, "ZOE@", 5).len(), 1);
+        assert_eq!(suggest(&list, "news", 5)[0].email, "news@shop.ch");
+        assert!(
+            suggest(&list, "z", 5).is_empty(),
+            "one letter is too little"
+        );
+        assert!(
+            suggest(&list, "eller", 5).is_empty(),
+            "only word starts match"
+        );
     }
 
     #[test]

@@ -361,7 +361,7 @@ fn reply_recipients(original: &Message, me: &str) -> Vec<Address> {
 }
 
 /// Addresses as they are typed into a field: `Name <a@b.c>, d@e.f`.
-pub(crate) fn format_addresses(addresses: &[Address]) -> String {
+pub fn format_addresses(addresses: &[Address]) -> String {
     addresses
         .iter()
         .map(|a| match (&a.name, a.email.parse()) {

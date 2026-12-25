@@ -6,8 +6,9 @@ use iced::widget::{
     button, column, container, mouse_area, row, rule, space, text, text_editor, text_input,
 };
 use iced::{Alignment, Element, Length, Size, window};
-use moth_core::model::MessageId;
+use moth_core::model::{Address, MessageId, suggest};
 use moth_core::send::Draft;
+use moth_core::send::format_addresses;
 
 use crate::icons::Icon;
 
@@ -29,6 +30,14 @@ pub struct Composer {
     initial: Draft,
     /// Sent or discarded: nothing to save on close.
     pub done: bool,
+    /// The address field being typed in, for completion.
+    completing: Option<Recipients>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Recipients {
+    To,
+    Cc,
 }
 
 #[derive(Debug, Clone)]
@@ -51,6 +60,7 @@ impl Composer {
             error: None,
             source: None,
             done: false,
+            completing: None,
         };
         // Read back through the editor so its normalisation is no change.
         composer.initial = composer.draft();
@@ -69,12 +79,67 @@ impl Composer {
 
     pub fn edit(&mut self, field: Field) {
         match field {
-            Field::To(v) => self.draft.to = v,
-            Field::Cc(v) => self.draft.cc = v,
-            Field::Subject(v) => self.draft.subject = v,
-            Field::Body(action) => self.body.perform(action),
+            Field::To(v) => {
+                self.draft.to = v;
+                self.completing = Some(Recipients::To);
+            }
+            Field::Cc(v) => {
+                self.draft.cc = v;
+                self.completing = Some(Recipients::Cc);
+            }
+            Field::Subject(v) => {
+                self.draft.subject = v;
+                self.completing = None;
+            }
+            Field::Body(action) => {
+                if action.is_edit() {
+                    self.completing = None;
+                }
+                self.body.perform(action);
+            }
         }
         self.error = None;
+    }
+
+    fn recipients(&self, which: Recipients) -> &str {
+        match which {
+            Recipients::To => &self.draft.to,
+            Recipients::Cc => &self.draft.cc,
+        }
+    }
+
+    /// Contacts matching the address being typed, without those already in
+    /// the field.
+    pub fn suggestions<'a>(&self, contacts: &'a [Address]) -> Vec<&'a Address> {
+        let Some(which) = self.completing else {
+            return Vec::new();
+        };
+        let value = self.recipients(which);
+        let typed = value.rsplit([',', ';']).next().unwrap_or_default();
+        let present = value.to_lowercase();
+        suggest(contacts, typed, 8)
+            .into_iter()
+            .filter(|c| !present.contains(&format!("{}>", c.email.to_lowercase())))
+            .take(4)
+            .collect()
+    }
+
+    /// Replaces the address being typed with `address`. Returns the field,
+    /// so the cursor can be put at its end.
+    pub fn complete(&mut self, address: &Address) -> Option<Recipients> {
+        let which = self.completing.take()?;
+        let value = match which {
+            Recipients::To => &mut self.draft.to,
+            Recipients::Cc => &mut self.draft.cc,
+        };
+        let keep = value.rfind([',', ';']).map_or(0, |i| i + 1);
+        value.truncate(keep);
+        if keep > 0 {
+            value.push(' ');
+        }
+        value.push_str(&format_addresses(std::slice::from_ref(address)));
+        value.push_str(", ");
+        Some(which)
     }
 
     /// The draft with the current body text.
@@ -111,7 +176,12 @@ impl Composer {
         }
     }
 
-    pub fn view(&self, id: window::Id, can_switch_account: bool) -> Element<'_, Msg> {
+    pub fn view<'a>(
+        &'a self,
+        id: window::Id,
+        can_switch_account: bool,
+        contacts: &'a [Address],
+    ) -> Element<'a, Msg> {
         let from = button(
             text(format!("From {}", self.draft.account))
                 .size(13)
@@ -178,11 +248,49 @@ impl Composer {
                     .on_press(Msg::ComposerShowCc(id)),
             );
         }
-        let mut fields = column![to_row, rule::horizontal(1).style(style::divider)];
+        let suggestions = self.suggestions(contacts);
+        let completion = |which: Recipients| -> Option<Element<'a, Msg>> {
+            if self.completing != Some(which) || suggestions.is_empty() {
+                return None;
+            }
+            let rows = suggestions.iter().enumerate().map(|(i, c)| {
+                let label = row![
+                    text(c.display().to_owned())
+                        .size(13)
+                        .font(style::text(Weight::Semibold)),
+                    text(c.email.clone()).size(13).color(style::FAINT),
+                    space::horizontal(),
+                    text(if i == 0 { "Tab" } else { "" })
+                        .size(11)
+                        .color(style::FAINT),
+                ]
+                .spacing(8)
+                .align_y(Alignment::Center);
+                button(label)
+                    .padding([5, 8])
+                    .width(Length::Fill)
+                    .style(style::ghost)
+                    .on_press(Msg::ComposerComplete(id, i))
+                    .into()
+            });
+            Some(
+                container(column(rows))
+                    .padding(iced::Padding::new(0.0).left(56).bottom(6))
+                    .into(),
+            )
+        };
+
+        let mut fields = column![to_row];
+        if let Some(list) = completion(Recipients::To) {
+            fields = fields.push(list);
+        }
+        fields = fields.push(rule::horizontal(1).style(style::divider));
         if self.show_cc {
-            fields = fields
-                .push(line("Cc", &self.draft.cc, "cc", Field::Cc))
-                .push(rule::horizontal(1).style(style::divider));
+            fields = fields.push(line("Cc", &self.draft.cc, "cc", Field::Cc));
+            if let Some(list) = completion(Recipients::Cc) {
+                fields = fields.push(list);
+            }
+            fields = fields.push(rule::horizontal(1).style(style::divider));
         }
         fields = fields
             .push(line(
