@@ -4,5 +4,7 @@
 pub mod config;
 pub mod imap;
 pub mod model;
+pub mod store;
+pub mod sync;
 
 pub use config::{Account, Config, ConfigError};

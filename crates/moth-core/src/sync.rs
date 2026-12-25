@@ -1,0 +1,249 @@
+//! One-way sync of recent mail from the server into the store.
+//!
+//! This only reads from the server (EXAMINE and BODY.PEEK), so it never changes
+//! flags or folders there. For each of inbox, sent and trash it:
+//! 1. finds the messages from the last `recent_days` days,
+//! 2. drops local messages that are gone from that set,
+//! 3. downloads the new ones,
+//! 4. refreshes seen/flagged for the ones it already had.
+
+use std::collections::HashSet;
+
+use async_imap::types::{Flag, NameAttribute};
+use futures::TryStreamExt;
+use jiff::{SignedDuration, Timestamp};
+use mail_parser::MessageParser;
+
+use crate::config::Account;
+use crate::imap::{self, ImapError, ImapSession};
+use crate::model::{Address, Folder};
+use crate::store::{NewMessage, Store, StoreError};
+
+/// Messages downloaded per FETCH command.
+const FETCH_CHUNK: usize = 50;
+/// Only the first part of each message is downloaded, so large attachments
+/// are skipped. The text body comes first in practically all mail.
+const BODY_LIMIT: u32 = 512 * 1024;
+
+#[derive(Debug, thiserror::Error)]
+pub enum SyncError {
+    #[error(transparent)]
+    Imap(#[from] ImapError),
+    #[error("IMAP: {0}")]
+    Protocol(#[from] async_imap::error::Error),
+    #[error(transparent)]
+    Store(#[from] StoreError),
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct FolderReport {
+    pub folder: Option<Folder>,
+    pub server_name: String,
+    pub fetched: usize,
+    pub removed: usize,
+    pub total: usize,
+}
+
+pub async fn sync_account(
+    account: &Account,
+    store: &mut Store,
+    recent_days: u32,
+) -> Result<Vec<FolderReport>, SyncError> {
+    let mut session = imap::connect(account).await?;
+    let folders = resolve_folders(&mut session, account).await?;
+    let since = since_date(recent_days);
+
+    let mut reports = Vec::new();
+    for (role, name) in folders {
+        reports.push(sync_folder(&mut session, store, account, role, &name, &since).await?);
+    }
+    session.logout().await.ok();
+    Ok(reports)
+}
+
+/// Server folder names for inbox, sent and trash. Special-use attributes from
+/// the server win over the config, which is the fallback.
+async fn resolve_folders(
+    session: &mut ImapSession,
+    account: &Account,
+) -> Result<Vec<(Folder, String)>, SyncError> {
+    let names: Vec<_> = session
+        .list(Some(""), Some("*"))
+        .await?
+        .try_collect()
+        .await?;
+    let find = |attribute: NameAttribute<'static>, fallback: &str| {
+        names
+            .iter()
+            .find(|n| n.attributes().contains(&attribute))
+            .map(|n| n.name().to_owned())
+            .unwrap_or_else(|| fallback.to_owned())
+    };
+    Ok(vec![
+        (Folder::Inbox, "INBOX".to_owned()),
+        (
+            Folder::Sent,
+            find(NameAttribute::Sent, &account.folders.sent),
+        ),
+        (
+            Folder::Trash,
+            find(NameAttribute::Trash, &account.folders.trash),
+        ),
+    ])
+}
+
+async fn sync_folder(
+    session: &mut ImapSession,
+    store: &mut Store,
+    account: &Account,
+    role: Folder,
+    name: &str,
+    since: &str,
+) -> Result<FolderReport, SyncError> {
+    let mailbox = session.examine(name).await?;
+    let folder_id = store.folder(&account.name, role, name, mailbox.uid_validity)?;
+
+    let remote: HashSet<u32> = if mailbox.exists == 0 {
+        HashSet::new()
+    } else {
+        session.uid_search(format!("SINCE {since}")).await?
+    };
+    let local: HashSet<u32> = store.uids(folder_id)?.into_iter().collect();
+
+    let gone: Vec<u32> = local.difference(&remote).copied().collect();
+    store.remove(folder_id, &gone)?;
+
+    let mut new: Vec<u32> = remote.difference(&local).copied().collect();
+    new.sort_unstable_by(|a, b| b.cmp(a)); // newest first
+    for chunk in new.chunks(FETCH_CHUNK) {
+        let query = format!("(UID FLAGS INTERNALDATE BODY.PEEK[]<0.{BODY_LIMIT}>)");
+        let fetches: Vec<_> = session
+            .uid_fetch(uid_set(chunk), query)
+            .await?
+            .try_collect()
+            .await?;
+        let messages: Vec<NewMessage> = fetches.iter().filter_map(to_new_message).collect();
+        store.insert(folder_id, &messages)?;
+    }
+
+    let mut kept: Vec<u32> = local.intersection(&remote).copied().collect();
+    kept.sort_unstable();
+    for chunk in kept.chunks(500) {
+        let fetches: Vec<_> = session
+            .uid_fetch(uid_set(chunk), "(UID FLAGS)")
+            .await?
+            .try_collect()
+            .await?;
+        let flags: Vec<(u32, bool, bool)> = fetches
+            .iter()
+            .filter_map(|f| {
+                let (seen, flagged) = flags(f);
+                Some((f.uid?, seen, flagged))
+            })
+            .collect();
+        store.set_flags(folder_id, &flags)?;
+    }
+
+    Ok(FolderReport {
+        folder: Some(role),
+        server_name: name.to_owned(),
+        fetched: new.len(),
+        removed: gone.len(),
+        total: remote.len(),
+    })
+}
+
+fn flags(fetch: &async_imap::types::Fetch) -> (bool, bool) {
+    let mut seen = false;
+    let mut flagged = false;
+    for flag in fetch.flags() {
+        match flag {
+            Flag::Seen => seen = true,
+            Flag::Flagged => flagged = true,
+            _ => {}
+        }
+    }
+    (seen, flagged)
+}
+
+fn to_new_message(fetch: &async_imap::types::Fetch) -> Option<NewMessage> {
+    let uid = fetch.uid?;
+    let raw = fetch.body()?;
+    let (seen, flagged) = flags(fetch);
+    let parsed = MessageParser::new().parse(raw);
+
+    let from = parsed
+        .as_ref()
+        .and_then(|m| m.from())
+        .and_then(|list| list.first())
+        .map(|mb| Address {
+            name: mb.name().map(str::to_owned),
+            email: mb.address().unwrap_or_default().to_owned(),
+        })
+        .unwrap_or(Address {
+            name: None,
+            email: String::new(),
+        });
+
+    let date = parsed
+        .as_ref()
+        .and_then(|m| m.date())
+        .map(|d| d.to_timestamp())
+        .or_else(|| fetch.internal_date().map(|d| d.timestamp()))
+        .unwrap_or_default();
+
+    Some(NewMessage {
+        uid,
+        message_id: parsed
+            .as_ref()
+            .and_then(|m| m.message_id())
+            .map(str::to_owned),
+        from,
+        subject: parsed
+            .as_ref()
+            .and_then(|m| m.subject())
+            .unwrap_or_default()
+            .to_owned(),
+        date,
+        seen,
+        flagged,
+        body: parsed
+            .as_ref()
+            .and_then(|m| m.body_text(0))
+            .map(|b| b.trim().to_owned())
+            .unwrap_or_default(),
+    })
+}
+
+fn uid_set(uids: &[u32]) -> String {
+    uids.iter()
+        .map(u32::to_string)
+        .collect::<Vec<_>>()
+        .join(",")
+}
+
+/// IMAP SEARCH date (day granularity, e.g. "25-Sep-2026") `days` ago.
+fn since_date(days: u32) -> String {
+    let then = Timestamp::now() - SignedDuration::from_hours(24 * i64::from(days));
+    then.strftime("%-d-%b-%Y").to_string()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn since_date_format() {
+        let date = since_date(0);
+        let parts: Vec<&str> = date.split('-').collect();
+        assert_eq!(parts.len(), 3);
+        assert!(parts[0].parse::<u8>().is_ok());
+        assert_eq!(parts[1].len(), 3);
+        assert_eq!(parts[2].len(), 4);
+    }
+
+    #[test]
+    fn uid_set_joins() {
+        assert_eq!(uid_set(&[3, 1, 2]), "3,1,2");
+    }
+}

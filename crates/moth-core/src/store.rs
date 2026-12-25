@@ -1,0 +1,322 @@
+//! Local mail store (SQLite). The UI only ever reads from here; sync writes.
+//!
+//! Location: `$XDG_DATA_HOME/moth/moth.db`, else `~/.local/share/moth/moth.db`.
+
+use std::path::{Path, PathBuf};
+
+use rusqlite::{Connection, OptionalExtension, params};
+
+use crate::model::{Address, Folder, Message, MessageId};
+
+const SCHEMA_VERSION: i64 = 1;
+
+const SCHEMA: &str = "
+CREATE TABLE folders (
+    id          INTEGER PRIMARY KEY,
+    account     TEXT NOT NULL,
+    role        TEXT NOT NULL,
+    name        TEXT NOT NULL,
+    uidvalidity INTEGER,
+    UNIQUE (account, role)
+);
+CREATE TABLE messages (
+    id         INTEGER PRIMARY KEY,
+    folder_id  INTEGER NOT NULL REFERENCES folders(id) ON DELETE CASCADE,
+    uid        INTEGER NOT NULL,
+    message_id TEXT,
+    from_name  TEXT,
+    from_email TEXT NOT NULL,
+    subject    TEXT NOT NULL,
+    date       INTEGER NOT NULL,
+    seen       INTEGER NOT NULL,
+    flagged    INTEGER NOT NULL,
+    body       TEXT NOT NULL,
+    UNIQUE (folder_id, uid)
+);
+CREATE INDEX messages_date ON messages(date);
+";
+
+#[derive(Debug, thiserror::Error)]
+pub enum StoreError {
+    #[error("could not determine data directory: neither XDG_DATA_HOME nor HOME is set")]
+    NoPath,
+    #[error("could not create {path}: {source}")]
+    CreateDir {
+        path: PathBuf,
+        source: std::io::Error,
+    },
+    #[error("database error: {0}")]
+    Sqlite(#[from] rusqlite::Error),
+    #[error("database schema version {0} is newer than this Moth supports")]
+    TooNew(i64),
+}
+
+pub struct Store {
+    conn: Connection,
+}
+
+/// A message as sync hands it to the store.
+pub struct NewMessage {
+    pub uid: u32,
+    pub message_id: Option<String>,
+    pub from: Address,
+    pub subject: String,
+    pub date: i64,
+    pub seen: bool,
+    pub flagged: bool,
+    pub body: String,
+}
+
+pub fn role_name(folder: Folder) -> &'static str {
+    match folder {
+        Folder::Inbox => "inbox",
+        Folder::Sent => "sent",
+        Folder::Flagged => "flagged",
+        Folder::Trash => "trash",
+    }
+}
+
+fn role_from_name(name: &str) -> Option<Folder> {
+    Folder::ALL.into_iter().find(|f| role_name(*f) == name)
+}
+
+impl Store {
+    pub fn default_path() -> Result<PathBuf, StoreError> {
+        let env = |key| std::env::var_os(key).filter(|v| !v.is_empty());
+        let base = match env("XDG_DATA_HOME") {
+            Some(dir) => PathBuf::from(dir),
+            None => PathBuf::from(env("HOME").ok_or(StoreError::NoPath)?).join(".local/share"),
+        };
+        Ok(base.join("moth").join("moth.db"))
+    }
+
+    pub fn open(path: &Path) -> Result<Self, StoreError> {
+        if let Some(dir) = path.parent() {
+            std::fs::create_dir_all(dir).map_err(|source| StoreError::CreateDir {
+                path: dir.to_owned(),
+                source,
+            })?;
+        }
+        Self::init(Connection::open(path)?)
+    }
+
+    pub fn open_in_memory() -> Result<Self, StoreError> {
+        Self::init(Connection::open_in_memory()?)
+    }
+
+    fn init(conn: Connection) -> Result<Self, StoreError> {
+        conn.pragma_update(None, "journal_mode", "WAL")?;
+        conn.pragma_update(None, "foreign_keys", true)?;
+        // Sync and the UI use separate connections; wait instead of failing.
+        conn.busy_timeout(std::time::Duration::from_secs(5))?;
+        let version: i64 = conn.pragma_query_value(None, "user_version", |r| r.get(0))?;
+        match version {
+            0 => {
+                conn.execute_batch(SCHEMA)?;
+                conn.pragma_update(None, "user_version", SCHEMA_VERSION)?;
+            }
+            SCHEMA_VERSION => {}
+            newer => return Err(StoreError::TooNew(newer)),
+        }
+        Ok(Self { conn })
+    }
+
+    /// Records the server folder for a role. If the server's UIDVALIDITY
+    /// changed, the UIDs we stored are meaningless, so the folder is emptied.
+    /// Returns the folder id.
+    pub fn folder(
+        &mut self,
+        account: &str,
+        role: Folder,
+        name: &str,
+        uidvalidity: Option<u32>,
+    ) -> Result<i64, StoreError> {
+        let tx = self.conn.transaction()?;
+        let existing: Option<(i64, Option<u32>)> = tx
+            .query_row(
+                "SELECT id, uidvalidity FROM folders WHERE account = ?1 AND role = ?2",
+                params![account, role_name(role)],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .optional()?;
+        let id = match existing {
+            Some((id, old)) => {
+                if old != uidvalidity {
+                    tx.execute("DELETE FROM messages WHERE folder_id = ?1", [id])?;
+                }
+                tx.execute(
+                    "UPDATE folders SET name = ?2, uidvalidity = ?3 WHERE id = ?1",
+                    params![id, name, uidvalidity],
+                )?;
+                id
+            }
+            None => {
+                tx.execute(
+                    "INSERT INTO folders (account, role, name, uidvalidity) VALUES (?1, ?2, ?3, ?4)",
+                    params![account, role_name(role), name, uidvalidity],
+                )?;
+                tx.last_insert_rowid()
+            }
+        };
+        tx.commit()?;
+        Ok(id)
+    }
+
+    pub fn uids(&self, folder_id: i64) -> Result<Vec<u32>, StoreError> {
+        let mut stmt = self
+            .conn
+            .prepare("SELECT uid FROM messages WHERE folder_id = ?1")?;
+        let uids = stmt
+            .query_map([folder_id], |r| r.get(0))?
+            .collect::<Result<_, _>>()?;
+        Ok(uids)
+    }
+
+    pub fn insert(&mut self, folder_id: i64, messages: &[NewMessage]) -> Result<(), StoreError> {
+        let tx = self.conn.transaction()?;
+        {
+            let mut stmt = tx.prepare(
+                "INSERT INTO messages
+                    (folder_id, uid, message_id, from_name, from_email, subject, date, seen, flagged, body)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)
+                 ON CONFLICT (folder_id, uid) DO UPDATE SET seen = excluded.seen, flagged = excluded.flagged",
+            )?;
+            for m in messages {
+                stmt.execute(params![
+                    folder_id,
+                    m.uid,
+                    m.message_id,
+                    m.from.name,
+                    m.from.email,
+                    m.subject,
+                    m.date,
+                    m.seen,
+                    m.flagged,
+                    m.body
+                ])?;
+            }
+        }
+        tx.commit()?;
+        Ok(())
+    }
+
+    pub fn set_flags(
+        &mut self,
+        folder_id: i64,
+        flags: &[(u32, bool, bool)],
+    ) -> Result<(), StoreError> {
+        let tx = self.conn.transaction()?;
+        {
+            let mut stmt = tx.prepare(
+                "UPDATE messages SET seen = ?3, flagged = ?4 WHERE folder_id = ?1 AND uid = ?2",
+            )?;
+            for (uid, seen, flagged) in flags {
+                stmt.execute(params![folder_id, uid, seen, flagged])?;
+            }
+        }
+        tx.commit()?;
+        Ok(())
+    }
+
+    pub fn remove(&mut self, folder_id: i64, uids: &[u32]) -> Result<(), StoreError> {
+        let tx = self.conn.transaction()?;
+        {
+            let mut stmt = tx.prepare("DELETE FROM messages WHERE folder_id = ?1 AND uid = ?2")?;
+            for uid in uids {
+                stmt.execute(params![folder_id, uid])?;
+            }
+        }
+        tx.commit()?;
+        Ok(())
+    }
+
+    /// Every stored message, newest first.
+    pub fn messages(&self) -> Result<Vec<Message>, StoreError> {
+        let mut stmt = self.conn.prepare(
+            "SELECT m.id, f.account, f.role, m.from_name, m.from_email, m.subject, m.date,
+                    m.seen, m.flagged, m.body
+             FROM messages m JOIN folders f ON f.id = m.folder_id
+             ORDER BY m.date DESC",
+        )?;
+        let rows = stmt.query_map([], |r| {
+            let role: String = r.get(2)?;
+            Ok((
+                role,
+                Message {
+                    id: MessageId(r.get::<_, i64>(0)? as u64),
+                    account: r.get(1)?,
+                    folder: Folder::Inbox,
+                    from: Address {
+                        name: r.get(3)?,
+                        email: r.get(4)?,
+                    },
+                    subject: r.get(5)?,
+                    date: r.get(6)?,
+                    seen: r.get(7)?,
+                    flagged: r.get(8)?,
+                    body: r.get(9)?,
+                },
+            ))
+        })?;
+        let mut messages = Vec::new();
+        for row in rows {
+            let (role, mut message) = row?;
+            let Some(folder) = role_from_name(&role) else {
+                continue;
+            };
+            message.folder = folder;
+            messages.push(message);
+        }
+        Ok(messages)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn new(uid: u32, seen: bool) -> NewMessage {
+        NewMessage {
+            uid,
+            message_id: None,
+            from: Address {
+                name: Some("Zoe".into()),
+                email: "z@x.ch".into(),
+            },
+            subject: format!("s{uid}"),
+            date: uid as i64,
+            seen,
+            flagged: false,
+            body: String::new(),
+        }
+    }
+
+    #[test]
+    fn insert_update_remove() {
+        let mut store = Store::open_in_memory().unwrap();
+        let inbox = store.folder("a", Folder::Inbox, "INBOX", Some(1)).unwrap();
+        store.insert(inbox, &[new(1, false), new(2, true)]).unwrap();
+        store.set_flags(inbox, &[(1, true, true)]).unwrap();
+        store.remove(inbox, &[2]).unwrap();
+
+        let all = store.messages().unwrap();
+        assert_eq!(all.len(), 1);
+        assert!(all[0].seen && all[0].flagged);
+        assert_eq!(all[0].folder, Folder::Inbox);
+        assert_eq!(store.uids(inbox).unwrap(), [1]);
+    }
+
+    #[test]
+    fn uidvalidity_change_clears_folder() {
+        let mut store = Store::open_in_memory().unwrap();
+        let inbox = store.folder("a", Folder::Inbox, "INBOX", Some(1)).unwrap();
+        store.insert(inbox, &[new(1, false)]).unwrap();
+        assert_eq!(
+            store.folder("a", Folder::Inbox, "INBOX", Some(1)).unwrap(),
+            inbox
+        );
+        assert_eq!(store.uids(inbox).unwrap().len(), 1);
+        store.folder("a", Folder::Inbox, "INBOX", Some(2)).unwrap();
+        assert!(store.uids(inbox).unwrap().is_empty());
+    }
+}
