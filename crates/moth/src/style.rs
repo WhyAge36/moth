@@ -66,6 +66,24 @@ pub fn ghost(_theme: &Theme, status: button::Status) -> button::Style {
     }
 }
 
+/// A clickable attachment in the reader.
+pub fn chip(_theme: &Theme, status: button::Status) -> button::Style {
+    button::Style {
+        background: Some(
+            match status {
+                button::Status::Hovered | button::Status::Pressed => {
+                    Color::from_rgb8(0x30, 0x30, 0x30)
+                }
+                _ => SELECTED,
+            }
+            .into(),
+        ),
+        text_color: TEXT,
+        border: Border::default().rounded(10),
+        ..button::Style::default()
+    }
+}
+
 /// A row in the mail list.
 pub fn list_item(selected: bool) -> impl Fn(&Theme, button::Status) -> button::Style {
     move |_theme, status| button::Style {

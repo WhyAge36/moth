@@ -196,6 +196,9 @@ enum Msg {
     ToggleSeen,
     /// Bring the last deleted mail back from the bin.
     Undo,
+    /// Save an attachment (by name) to Downloads and open it.
+    OpenAttachment(MessageId, String),
+    AttachmentSaved(Result<std::path::PathBuf, String>),
     /// A link in a body was clicked.
     Link(String),
     /// The server says this account's mail changed, or it is time to look.
@@ -721,6 +724,42 @@ impl Moth {
                 self.selected = Some(id);
                 return task;
             }
+            Msg::OpenAttachment(id, name) => {
+                let target = self
+                    .store
+                    .as_ref()
+                    .and_then(|s| s.locate(id).ok().flatten());
+                let account = target
+                    .as_ref()
+                    .and_then(|t| self.configs.iter().find(|a| a.name == t.account))
+                    .cloned();
+                let (Some(target), Some(account)) = (target, account) else {
+                    self.status = Some("Demo mode: no attachments to open.".into());
+                    return Task::none();
+                };
+                self.status = Some(format!("Downloading {name}"));
+                return Task::perform(
+                    async move {
+                        let attachments = send::fetch_attachments(&account, &target)
+                            .await
+                            .map_err(|e| format!("Could not download {name}: {e}"))?;
+                        let attachment = attachments
+                            .into_iter()
+                            .find(|a| a.name == name)
+                            .ok_or_else(|| format!("{name} is no longer on the server"))?;
+                        save_download(&attachment.name, &attachment.data)
+                            .map_err(|e| format!("Could not save {name}: {e}"))
+                    },
+                    Msg::AttachmentSaved,
+                );
+            }
+            Msg::AttachmentSaved(result) => match result {
+                Ok(path) => {
+                    self.status = None;
+                    links::open(&path.to_string_lossy());
+                }
+                Err(e) => self.status = Some(e),
+            },
             Msg::Link(target) => {
                 if let Some(address) = target.strip_prefix("mailto:") {
                     let mut draft = Draft::new(&self.compose_account());
@@ -1390,6 +1429,56 @@ impl Moth {
     }
 }
 
+/// Writes a file to the Downloads folder without overwriting anything:
+/// `report.pdf`, then `report (2).pdf` and so on.
+fn save_download(name: &str, data: &[u8]) -> std::io::Result<std::path::PathBuf> {
+    let home = std::env::var_os("HOME")
+        .map(std::path::PathBuf::from)
+        .unwrap_or_default();
+    let dir = std::env::var_os("XDG_DOWNLOAD_DIR")
+        .map(std::path::PathBuf::from)
+        .unwrap_or_else(|| home.join("Downloads"));
+    std::fs::create_dir_all(&dir)?;
+    let path = unique_path(&dir, &safe_file_name(name));
+    std::fs::write(&path, data)?;
+    Ok(path)
+}
+
+/// A name sent by someone else, made safe to use as a file name.
+fn safe_file_name(name: &str) -> String {
+    let cleaned: String = name
+        .chars()
+        .map(|c| {
+            if c == '/' || c == '\\' || c.is_control() {
+                '_'
+            } else {
+                c
+            }
+        })
+        .collect();
+    let cleaned = cleaned.trim().trim_start_matches('.');
+    if cleaned.is_empty() {
+        "attachment".into()
+    } else {
+        cleaned.to_owned()
+    }
+}
+
+fn unique_path(dir: &std::path::Path, name: &str) -> std::path::PathBuf {
+    let first = dir.join(name);
+    if !first.exists() {
+        return first;
+    }
+    let (stem, ext) = match name.rsplit_once('.') {
+        Some((stem, ext)) if !stem.is_empty() => (stem, format!(".{ext}")),
+        _ => (name, String::new()),
+    };
+    (2..)
+        .map(|n| dir.join(format!("{stem} ({n}){ext}")))
+        .find(|p| !p.exists())
+        .expect("some name is free")
+}
+
 /// How long a push connection idles before syncing anyway, which also picks
 /// up changes outside the inbox. Servers end IDLE after 29 minutes.
 const PUSH_TIMEOUT: Duration = Duration::from_secs(10 * 60);
@@ -1469,10 +1558,20 @@ fn message_view(message: &Message, subject_size: f32) -> Element<'_, Msg> {
         page
     } else {
         page.push(
-            row(message
-                .attachments
-                .iter()
-                .map(|name| compose::attachment_chip(name, 0, None)))
+            row(message.attachments.iter().map(|name| {
+                button(
+                    row![
+                        Icon::Attach.view(12.0, style::MUTED),
+                        text(name).size(12).color(style::TEXT),
+                    ]
+                    .spacing(6)
+                    .align_y(Alignment::Center),
+                )
+                .padding([4, 10])
+                .style(style::chip)
+                .on_press(Msg::OpenAttachment(message.id, name.clone()))
+                .into()
+            }))
             .spacing(6)
             .wrap()
             .vertical_spacing(6),
@@ -1637,6 +1736,20 @@ mod tests {
         moth.reload();
         moth.select_first();
         moth
+    }
+
+    #[test]
+    fn downloads_get_safe_unique_names() {
+        assert_eq!(safe_file_name("../../etc/passwd"), "_.._etc_passwd");
+        assert_eq!(safe_file_name(".hidden"), "hidden");
+        assert_eq!(safe_file_name("  "), "attachment");
+        let dir = std::env::temp_dir().join(format!("moth-test-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("a.pdf"), b"").unwrap();
+        std::fs::write(dir.join("a (2).pdf"), b"").unwrap();
+        assert_eq!(unique_path(&dir, "a.pdf"), dir.join("a (3).pdf"));
+        assert_eq!(unique_path(&dir, "b"), dir.join("b"));
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 
     #[test]
