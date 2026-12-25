@@ -63,7 +63,7 @@ pub async fn sync_account(
 
 /// Server folder names for inbox, sent and trash. Special-use attributes from
 /// the server win over the config, which is the fallback.
-async fn resolve_folders(
+pub(crate) async fn resolve_folders(
     session: &mut ImapSession,
     account: &Account,
 ) -> Result<Vec<(Folder, String)>, SyncError> {

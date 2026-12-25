@@ -1,6 +1,7 @@
 //! Moth's UI-independent core: configuration, the mail model, IMAP access,
 //! the local store and sync.
 
+pub mod actions;
 pub mod config;
 pub mod imap;
 pub mod model;

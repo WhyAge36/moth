@@ -67,6 +67,16 @@ pub struct NewMessage {
     pub body: String,
 }
 
+/// Where a stored message lives on the server.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ServerRef {
+    pub account: String,
+    pub role: Folder,
+    pub folder: String,
+    pub uidvalidity: Option<u32>,
+    pub uid: u32,
+}
+
 pub fn role_name(folder: Folder) -> &'static str {
     match folder {
         Folder::Inbox => "inbox",
@@ -230,6 +240,60 @@ impl Store {
         Ok(())
     }
 
+    pub fn locate(&self, id: MessageId) -> Result<Option<ServerRef>, StoreError> {
+        let row = self
+            .conn
+            .query_row(
+                "SELECT f.account, f.role, f.name, f.uidvalidity, m.uid
+                 FROM messages m JOIN folders f ON f.id = m.folder_id
+                 WHERE m.id = ?1",
+                [id.0 as i64],
+                |r| {
+                    Ok((
+                        r.get::<_, String>(0)?,
+                        r.get::<_, String>(1)?,
+                        r.get::<_, String>(2)?,
+                        r.get::<_, Option<u32>>(3)?,
+                        r.get::<_, u32>(4)?,
+                    ))
+                },
+            )
+            .optional()?;
+        Ok(row.and_then(|(account, role, folder, uidvalidity, uid)| {
+            Some(ServerRef {
+                account,
+                role: role_from_name(&role)?,
+                folder,
+                uidvalidity,
+                uid,
+            })
+        }))
+    }
+
+    pub fn set_seen(&mut self, id: MessageId, seen: bool) -> Result<(), StoreError> {
+        self.conn.execute(
+            "UPDATE messages SET seen = ?2 WHERE id = ?1",
+            params![id.0 as i64, seen],
+        )?;
+        Ok(())
+    }
+
+    pub fn set_flagged(&mut self, id: MessageId, flagged: bool) -> Result<(), StoreError> {
+        self.conn.execute(
+            "UPDATE messages SET flagged = ?2 WHERE id = ?1",
+            params![id.0 as i64, flagged],
+        )?;
+        Ok(())
+    }
+
+    /// Drops a message locally. After a delete it shows up in trash with the
+    /// next sync, under the UID the server gives it there.
+    pub fn forget(&mut self, id: MessageId) -> Result<(), StoreError> {
+        self.conn
+            .execute("DELETE FROM messages WHERE id = ?1", [id.0 as i64])?;
+        Ok(())
+    }
+
     /// Every stored message, newest first.
     pub fn messages(&self) -> Result<Vec<Message>, StoreError> {
         let mut stmt = self.conn.prepare(
@@ -304,6 +368,35 @@ mod tests {
         assert!(all[0].seen && all[0].flagged);
         assert_eq!(all[0].folder, Folder::Inbox);
         assert_eq!(store.uids(inbox).unwrap(), [1]);
+    }
+
+    #[test]
+    fn locate_and_local_changes() {
+        let mut store = Store::open_in_memory().unwrap();
+        let inbox = store.folder("a", Folder::Inbox, "INBOX", Some(7)).unwrap();
+        store.insert(inbox, &[new(42, false)]).unwrap();
+        let id = store.messages().unwrap()[0].id;
+
+        let at = store.locate(id).unwrap().unwrap();
+        assert_eq!(
+            at,
+            ServerRef {
+                account: "a".into(),
+                role: Folder::Inbox,
+                folder: "INBOX".into(),
+                uidvalidity: Some(7),
+                uid: 42,
+            }
+        );
+
+        store.set_seen(id, true).unwrap();
+        store.set_flagged(id, true).unwrap();
+        let m = &store.messages().unwrap()[0];
+        assert!(m.seen && m.flagged);
+
+        store.forget(id).unwrap();
+        assert!(store.messages().unwrap().is_empty());
+        assert!(store.locate(id).unwrap().is_none());
     }
 
     #[test]
