@@ -282,7 +282,13 @@ impl Moth {
             }
         };
         match Store::open(&store_path) {
-            Ok(store) => moth.store = Some(store),
+            Ok(mut store) => {
+                let names: Vec<&str> = config.accounts.iter().map(|a| a.name.as_str()).collect();
+                if let Err(e) = store.keep_accounts(&names) {
+                    moth.status = Some(e.to_string());
+                }
+                moth.store = Some(store);
+            }
             Err(e) => {
                 moth.status = Some(e.to_string());
                 return (moth, open);

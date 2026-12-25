@@ -308,6 +308,24 @@ impl Store {
         Ok(())
     }
 
+    /// Drops the mail of accounts that are no longer configured (removed or
+    /// renamed), so it does not linger in the list. Returns how many folders
+    /// went.
+    pub fn keep_accounts(&mut self, names: &[&str]) -> Result<usize, StoreError> {
+        let stored: Vec<String> = self
+            .conn
+            .prepare("SELECT DISTINCT account FROM folders")?
+            .query_map([], |r| r.get(0))?
+            .collect::<Result<_, _>>()?;
+        let mut removed = 0;
+        for account in stored.iter().filter(|a| !names.contains(&a.as_str())) {
+            removed += self
+                .conn
+                .execute("DELETE FROM folders WHERE account = ?1", [account])?;
+        }
+        Ok(removed)
+    }
+
     /// Drops a message locally. After a delete it shows up in trash with the
     /// next sync, under the UID the server gives it there.
     pub fn forget(&mut self, id: MessageId) -> Result<(), StoreError> {
@@ -448,6 +466,21 @@ mod tests {
         store.forget(id).unwrap();
         assert!(store.messages().unwrap().is_empty());
         assert!(store.locate(id).unwrap().is_none());
+    }
+
+    #[test]
+    fn unconfigured_accounts_are_dropped() {
+        let mut store = Store::open_in_memory().unwrap();
+        for account in ["iCloud", "icloud"] {
+            let f = store
+                .folder(account, Folder::Inbox, "INBOX", Some(1))
+                .unwrap();
+            store.insert(f, &[new(1, false)]).unwrap();
+        }
+        assert_eq!(store.keep_accounts(&["icloud"]).unwrap(), 1);
+        let left = store.messages().unwrap();
+        assert_eq!(left.len(), 1);
+        assert_eq!(left[0].account, "icloud");
     }
 
     #[test]
