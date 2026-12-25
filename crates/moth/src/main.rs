@@ -7,6 +7,7 @@
 mod compose;
 mod demo;
 mod icons;
+mod links;
 #[cfg(target_os = "macos")]
 mod macos;
 mod screenshot;
@@ -15,8 +16,8 @@ mod style;
 use iced::keyboard::{self, Key, key::Named};
 use iced::mouse::ScrollDelta;
 use iced::widget::{
-    Column, button, column, container, mouse_area, operation, row, scrollable, space, text,
-    text_input,
+    Column, button, column, container, mouse_area, operation, rich_text, row, scrollable, space,
+    span, text, text_input,
 };
 use std::collections::BTreeMap;
 use std::time::{Duration, Instant};
@@ -189,6 +190,8 @@ enum Msg {
     /// Close the compose window without saving, and delete its saved draft.
     DiscardDraft(window::Id),
     DraftSaved(String, Result<(), String>),
+    /// A link in a body was clicked.
+    Link(String),
     /// The server says this account's mail changed, or it is time to look.
     Remote(String),
     DraftLoaded(MessageId, Result<Draft, String>),
@@ -674,6 +677,15 @@ impl Moth {
                 }
                 Err(e) => self.status = Some(e),
             },
+            Msg::Link(target) => {
+                if let Some(address) = target.strip_prefix("mailto:") {
+                    let mut draft = Draft::new(&self.compose_account());
+                    // mailto:a@b.c?subject=... : keep just the address.
+                    draft.to = address.split('?').next().unwrap_or_default().to_owned();
+                    return self.open_composer(draft);
+                }
+                links::open(&target);
+            }
             Msg::Remote(account) => {
                 // The running sync may have missed it: go again afterwards.
                 if self.syncing > 0 {
@@ -1416,7 +1428,24 @@ fn message_view(message: &Message, subject_size: f32) -> Element<'_, Msg> {
             .vertical_spacing(6),
         )
     };
-    page.push(text(&message.body).size(15).line_height(1.5))
+    page.push(body_view(&message.body)).into()
+}
+
+/// The body as text, with web and mail addresses as links.
+fn body_view(body: &str) -> Element<'_, Msg> {
+    let spans: Vec<_> = links::split(body)
+        .into_iter()
+        .map(|piece| match piece {
+            links::Piece::Text(t) => span(t),
+            links::Piece::Link { text, target } => {
+                span(text).color(style::ACCENT).underline(true).link(target)
+            }
+        })
+        .collect();
+    rich_text(spans)
+        .size(15)
+        .line_height(1.5)
+        .on_link_click(Msg::Link)
         .into()
 }
 
