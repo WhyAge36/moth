@@ -8,6 +8,8 @@ use iced::widget::{
 use iced::{Alignment, Element, Length, Size, window};
 use moth_core::send::Draft;
 
+use crate::icons::Icon;
+
 use crate::{Msg, style};
 
 pub struct Composer {
@@ -15,6 +17,8 @@ pub struct Composer {
     pub body: text_editor::Content,
     pub show_cc: bool,
     pub sending: bool,
+    /// The original's attachments are being fetched (forwarding).
+    pub loading_attachments: bool,
     pub error: Option<String>,
 }
 
@@ -33,6 +37,7 @@ impl Composer {
             show_cc: !draft.cc.is_empty(),
             draft,
             sending: false,
+            loading_attachments: false,
             error: None,
         }
     }
@@ -89,10 +94,16 @@ impl Composer {
         )
         .padding([5, 12])
         .style(style::primary)
-        .on_press_maybe((!self.sending).then_some(Msg::Send(id)));
+        .on_press_maybe((!self.sending && !self.loading_attachments).then_some(Msg::Send(id)));
+
+        let attach = button(Icon::Attach.view(16.0, style::MUTED))
+            .padding(6)
+            .style(style::ghost)
+            .on_press(Msg::ComposerAttach(id));
 
         let top = mouse_area(
-            row![from, space::horizontal(), send]
+            row![from, space::horizontal(), attach, send]
+                .spacing(6)
                 .height(crate::TOP_BAR)
                 .align_y(Alignment::Center),
         )
@@ -158,7 +169,27 @@ impl Composer {
             .padding([16, 0])
             .style(style::bare_editor);
 
-        let mut sheet = column![fields, body];
+        let mut sheet = column![fields];
+        if self.loading_attachments || !self.draft.attachments.is_empty() {
+            let mut chips = row![].spacing(6);
+            for (i, attachment) in self.draft.attachments.iter().enumerate() {
+                chips = chips.push(attachment_chip(
+                    &attachment.name,
+                    attachment.data.len(),
+                    Some(Msg::ComposerRemoveAttachment(id, i)),
+                ));
+            }
+            if self.loading_attachments {
+                chips = chips.push(text("Loading attachments").size(12).color(style::FAINT));
+            }
+            sheet = sheet.push(
+                container(chips.wrap().vertical_spacing(6))
+                    .padding([10, 0])
+                    .width(Length::Fill),
+            );
+            sheet = sheet.push(rule::horizontal(1).style(style::divider));
+        }
+        let mut sheet = sheet.push(body);
         if let Some(error) = &self.error {
             sheet = sheet.push(text(error).size(12).color(style::ERROR));
         }
@@ -174,6 +205,35 @@ impl Composer {
             .height(Length::Fill)
             .style(style::window)
             .into()
+    }
+}
+
+/// A rounded label for an attachment, with a remove button when `remove` is set.
+pub fn attachment_chip<'a>(name: &str, size: usize, remove: Option<Msg>) -> Element<'a, Msg> {
+    let mut chip = row![
+        Icon::Attach.view(12.0, style::MUTED),
+        text(name.to_owned()).size(12).color(style::TEXT),
+        text(human_size(size)).size(12).color(style::FAINT),
+    ]
+    .spacing(6)
+    .align_y(Alignment::Center);
+    if let Some(msg) = remove {
+        chip = chip.push(
+            button(Icon::Close.view(10.0, style::MUTED))
+                .padding(2)
+                .style(style::ghost)
+                .on_press(msg),
+        );
+    }
+    container(chip).padding([4, 10]).style(style::card).into()
+}
+
+pub fn human_size(bytes: usize) -> String {
+    match bytes {
+        0 => String::new(),
+        b if b < 1024 => format!("{b} B"),
+        b if b < 1024 * 1024 => format!("{} KB", b.div_ceil(1024)),
+        b => format!("{:.1} MB", b as f64 / (1024.0 * 1024.0)),
     }
 }
 

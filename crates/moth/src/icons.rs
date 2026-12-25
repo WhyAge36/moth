@@ -15,6 +15,8 @@ pub enum Icon {
     Forward,
     Expand,
     All,
+    Attach,
+    Close,
 }
 
 impl Icon {
@@ -30,6 +32,8 @@ impl Icon {
             Icon::Forward => include_bytes!("icons/forward.svg"),
             Icon::Expand => include_bytes!("icons/expand.svg"),
             Icon::All => include_bytes!("icons/all.svg"),
+            Icon::Attach => include_bytes!("icons/attach.svg"),
+            Icon::Close => include_bytes!("icons/close.svg"),
         }
     }
 

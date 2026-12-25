@@ -27,7 +27,7 @@ use iced::{Alignment, Element, Length, Size, Subscription, Task, Theme, window};
 use jiff::{Timestamp, ZonedDateTime, tz::TimeZone};
 use moth_core::actions::{self, Action, Change};
 use moth_core::model::{Folder, Message, MessageId, from_same_sender};
-use moth_core::send::{self, Draft};
+use moth_core::send::{self, Attachment, Draft};
 use moth_core::store::Store;
 use moth_core::{Account, Config, sync};
 
@@ -178,6 +178,11 @@ enum Msg {
     /// Ok carries the error from saving the copy to Sent, if that failed.
     SendDone(window::Id, Result<Option<String>, String>),
     CloseComposer(window::Id),
+    /// Open the file picker for this compose window.
+    ComposerAttach(window::Id),
+    ComposerRemoveAttachment(window::Id, usize),
+    Attached(window::Id, Result<Vec<Attachment>, String>),
+    FileDropped(window::Id, std::path::PathBuf),
     TrafficLightsHidden(usize),
     Synced(String, Result<(), String>),
     /// Result of sending a batch: per account, an error if it failed, and
@@ -298,11 +303,34 @@ impl Moth {
     }
 
     fn open_composer(&mut self, draft: Draft) -> Task<Msg> {
+        self.open_composer_window(draft).1
+    }
+
+    fn open_composer_window(&mut self, draft: Draft) -> (window::Id, Task<Msg>) {
         let composer = Composer::new(draft);
         let (id, open) = window::open(compose::window_settings());
         let focus = iced::widget::operation::focus(composer.first_field(id));
         self.composers.insert(id, composer);
-        open.discard().chain(focus)
+        (id, open.discard().chain(focus))
+    }
+
+    /// Fetches the attachments of a stored message, for forwarding. `None`
+    /// in demo mode or when the message is not on a server.
+    fn forward_attachments(
+        &self,
+        id: MessageId,
+    ) -> Option<impl std::future::Future<Output = Result<Vec<Attachment>, String>> + use<>> {
+        let target = self.store.as_ref()?.locate(id).ok()??;
+        let account = self
+            .configs
+            .iter()
+            .find(|a| a.name == target.account)?
+            .clone();
+        Some(async move {
+            send::fetch_attachments(&account, &target)
+                .await
+                .map_err(|e| format!("Could not fetch the attachments: {e}"))
+        })
     }
 
     fn profile_name(&self) -> &str {
@@ -573,7 +601,21 @@ impl Moth {
                     Msg::ReplyAll => Draft::reply_all(message, account, me),
                     _ => Draft::forward(message, account),
                 };
-                return self.open_composer(draft);
+                // A forward carries the original's attachments. Sync keeps
+                // only names, so fetch the whole message from the server.
+                let fetch = match (&msg, message.attachments.is_empty()) {
+                    (Msg::Forward, false) => self.forward_attachments(message.id),
+                    _ => None,
+                };
+                let (id, open) = self.open_composer_window(draft);
+                let Some(fetch) = fetch else { return open };
+                if let Some(c) = self.composers.get_mut(&id) {
+                    c.loading_attachments = true;
+                }
+                return Task::batch([
+                    open,
+                    Task::perform(fetch, move |result| Msg::Attached(id, result)),
+                ]);
             }
             Msg::ComposerEdit(id, field) => {
                 if let Some(c) = self.composers.get_mut(&id) {
@@ -645,6 +687,45 @@ impl Moth {
                 }
             }
             Msg::CloseComposer(id) => return window::close(id),
+            Msg::ComposerAttach(id) => {
+                return Task::perform(
+                    async {
+                        let Some(files) = rfd::AsyncFileDialog::new().pick_files().await else {
+                            return Ok(Vec::new());
+                        };
+                        let mut attachments = Vec::new();
+                        for file in files {
+                            attachments.push(Attachment::new(file.file_name(), file.read().await));
+                        }
+                        Ok(attachments)
+                    },
+                    move |result| Msg::Attached(id, result),
+                );
+            }
+            Msg::FileDropped(id, path) => {
+                if self.composers.contains_key(&id) {
+                    let result = Attachment::from_path(&path)
+                        .map(|a| vec![a])
+                        .map_err(|e| format!("{}: {e}", path.display()));
+                    return self.update(Msg::Attached(id, result));
+                }
+            }
+            Msg::Attached(id, result) => {
+                if let Some(c) = self.composers.get_mut(&id) {
+                    c.loading_attachments = false;
+                    match result {
+                        Ok(attachments) => c.draft.attachments.extend(attachments),
+                        Err(e) => c.error = Some(e),
+                    }
+                }
+            }
+            Msg::ComposerRemoveAttachment(id, index) => {
+                if let Some(c) = self.composers.get_mut(&id)
+                    && index < c.draft.attachments.len()
+                {
+                    c.draft.attachments.remove(index);
+                }
+            }
             Msg::WindowClosed(id) => {
                 if id == self.main_window {
                     return iced::exit();
@@ -663,7 +744,14 @@ impl Moth {
                     Task::none()
                 };
                 let reply = if screenshot::compose() && id == self.main_window {
-                    self.update(Msg::Reply)
+                    if screenshot::forward()
+                        && let Some(m) = self.messages.iter().find(|m| !m.attachments.is_empty())
+                    {
+                        self.selected = Some(m.id);
+                        self.update(Msg::Forward)
+                    } else {
+                        self.update(Msg::Reply)
+                    }
                 } else {
                     Task::none()
                 };
@@ -677,7 +765,14 @@ impl Moth {
                     Task::none()
                 };
                 let reply = if screenshot::compose() && id == self.main_window {
-                    self.update(Msg::Reply)
+                    if screenshot::forward()
+                        && let Some(m) = self.messages.iter().find(|m| !m.attachments.is_empty())
+                    {
+                        self.selected = Some(m.id);
+                        self.update(Msg::Forward)
+                    } else {
+                        self.update(Msg::Reply)
+                    }
                 } else {
                     Task::none()
                 };
@@ -759,6 +854,9 @@ impl Moth {
         Subscription::batch([
             event::listen_with(|event, status, id| match (event, status) {
                 (iced::Event::Keyboard(e), event::Status::Ignored) => Some(Msg::Key(id, e)),
+                (iced::Event::Window(window::Event::FileDropped(path)), _) => {
+                    Some(Msg::FileDropped(id, path))
+                }
                 _ => None,
             }),
             window::open_events().map(Msg::WindowOpened),
@@ -1028,7 +1126,7 @@ fn sync_task(account: Account, recent_days: u32, store_path: std::path::PathBuf)
 }
 
 fn message_view(message: &Message, subject_size: f32) -> Element<'_, Msg> {
-    column![
+    let page = column![
         text(&message.subject)
             .size(subject_size)
             .font(if subject_size >= 20.0 {
@@ -1049,10 +1147,23 @@ fn message_view(message: &Message, subject_size: f32) -> Element<'_, Msg> {
                 .wrapping(text::Wrapping::None),
         ]
         .spacing(8),
-        text(&message.body).size(15).line_height(1.5),
     ]
-    .spacing(12)
-    .into()
+    .spacing(12);
+    let page = if message.attachments.is_empty() {
+        page
+    } else {
+        page.push(
+            row(message
+                .attachments
+                .iter()
+                .map(|name| compose::attachment_chip(name, 0, None)))
+            .spacing(6)
+            .wrap()
+            .vertical_spacing(6),
+        )
+    };
+    page.push(text(&message.body).size(15).line_height(1.5))
+        .into()
 }
 
 /// A single line of text that takes the remaining width and is cut off at its

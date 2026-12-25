@@ -11,10 +11,15 @@ pub fn after_open(_id: window::Id) -> Task<Msg> {
     Task::none()
 }
 
-/// With `MOTH_SCREENSHOT_COMPOSE=1`, open a reply at startup and capture that
+/// With `MOTH_SCREENSHOT_COMPOSE` set, open a reply (or, with `forward`, a
+/// forward of the newest mail with attachments) at startup and capture that
 /// window instead of the main one.
 pub fn compose() -> bool {
     cfg!(feature = "screenshot") && std::env::var_os("MOTH_SCREENSHOT_COMPOSE").is_some()
+}
+
+pub fn forward() -> bool {
+    compose() && std::env::var("MOTH_SCREENSHOT_COMPOSE").is_ok_and(|v| v == "forward")
 }
 
 #[cfg(feature = "screenshot")]

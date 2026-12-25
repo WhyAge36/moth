@@ -3,15 +3,17 @@
 //! After sending, a copy is saved to the account's sent folder over IMAP, as
 //! iCloud and most providers do not do that for mail sent over SMTP.
 
+use futures::TryStreamExt;
 use jiff::Timestamp;
 use jiff::tz::TimeZone;
-use lettre::message::{Mailbox, Mailboxes, MultiPart};
+use lettre::message::{Mailbox, Mailboxes, MultiPart, header::ContentType};
 use lettre::transport::smtp::authentication::Credentials;
 use lettre::{AsyncSmtpTransport, AsyncTransport, Tokio1Executor};
 
 use crate::config::{Account, ConfigError, Security};
 use crate::imap::{self, ImapError};
 use crate::model::{Address, Folder, Message};
+use crate::store::ServerRef;
 use crate::sync::resolve_folders;
 
 #[derive(Debug, thiserror::Error)]
@@ -41,6 +43,49 @@ pub struct Draft {
     pub body: String,
     /// Message-ID (without angle brackets) of the mail being replied to.
     pub in_reply_to: Option<String>,
+    pub attachments: Vec<Attachment>,
+}
+
+#[derive(Clone, PartialEq, Eq)]
+pub struct Attachment {
+    pub name: String,
+    /// MIME type, e.g. `application/pdf`.
+    pub content_type: String,
+    pub data: Vec<u8>,
+}
+
+impl std::fmt::Debug for Attachment {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Attachment")
+            .field("name", &self.name)
+            .field("content_type", &self.content_type)
+            .field("bytes", &self.data.len())
+            .finish()
+    }
+}
+
+impl Attachment {
+    /// Reads a file; the content type is guessed from its extension.
+    pub fn from_path(path: &std::path::Path) -> std::io::Result<Self> {
+        let data = std::fs::read(path)?;
+        let name = path
+            .file_name()
+            .map(|n| n.to_string_lossy().into_owned())
+            .unwrap_or_else(|| "attachment".into());
+        Ok(Self::new(name, data))
+    }
+
+    pub fn new(name: String, data: Vec<u8>) -> Self {
+        let content_type = mime_guess::from_path(&name)
+            .first_or_octet_stream()
+            .essence_str()
+            .to_owned();
+        Self {
+            name,
+            content_type,
+            data,
+        }
+    }
 }
 
 /// What happened after the mail itself was sent successfully.
@@ -136,10 +181,21 @@ impl Draft {
             let id = format!("<{}>", id.trim_matches(['<', '>']));
             builder = builder.in_reply_to(id.clone()).references(id);
         }
-        Ok(builder.multipart(MultiPart::alternative_plain_html(
-            self.body.clone(),
-            markdown_to_html(&self.body),
-        ))?)
+        let text =
+            MultiPart::alternative_plain_html(self.body.clone(), markdown_to_html(&self.body));
+        if self.attachments.is_empty() {
+            return Ok(builder.multipart(text)?);
+        }
+        let mut mixed = MultiPart::mixed().multipart(text);
+        for attachment in &self.attachments {
+            let content_type = ContentType::parse(&attachment.content_type)
+                .unwrap_or_else(|_| ContentType::parse("application/octet-stream").expect("valid"));
+            mixed = mixed.singlepart(
+                lettre::message::Attachment::new(attachment.name.clone())
+                    .body(attachment.data.clone(), content_type),
+            );
+        }
+        Ok(builder.multipart(mixed)?)
     }
 }
 
@@ -199,6 +255,52 @@ async fn save_copy(account: &Account, raw: &[u8]) -> Result<(), ImapError> {
     let result = session.append(&sent, Some("(\\Seen)"), None, raw).await;
     session.logout().await.ok();
     result.map_err(ImapError::Imap)
+}
+
+/// Downloads the whole of a stored message (sync keeps only the first part)
+/// and returns its attachments, for forwarding.
+pub async fn fetch_attachments(
+    account: &Account,
+    target: &ServerRef,
+) -> Result<Vec<Attachment>, ImapError> {
+    let mut session = imap::connect(account).await?;
+    session.examine(&target.folder).await?;
+    let fetches: Vec<_> = session
+        .uid_fetch(target.uid.to_string(), "(UID BODY.PEEK[])")
+        .await?
+        .try_collect()
+        .await?;
+    session.logout().await.ok();
+
+    let Some(raw) = fetches.iter().find_map(|f| f.body()) else {
+        return Ok(Vec::new());
+    };
+    Ok(attachments_of(raw))
+}
+
+/// The attachments of a raw message, decoded.
+pub fn attachments_of(raw: &[u8]) -> Vec<Attachment> {
+    let Some(message) = mail_parser::MessageParser::new().parse(raw) else {
+        return Vec::new();
+    };
+    message
+        .attachments()
+        .map(|part| {
+            let name = part.attachment_name().unwrap_or("attachment").to_owned();
+            let content_type = part
+                .content_type()
+                .map(|ct| match ct.subtype() {
+                    Some(sub) => format!("{}/{sub}", ct.ctype()),
+                    None => ct.ctype().to_owned(),
+                })
+                .unwrap_or_else(|| "application/octet-stream".into());
+            Attachment {
+                name,
+                content_type,
+                data: part.decoded().into_owned(),
+            }
+        })
+        .collect()
 }
 
 /// Splits on commas and semicolons; accepts `a@b.c` and `Name <a@b.c>`.
@@ -442,6 +544,31 @@ mod tests {
         assert!(raw.contains("Content-Type: text/html; charset=utf-8"));
         assert!(raw.contains("**bold**"));
         assert!(raw.contains("<strong>bold</strong>"));
+    }
+
+    #[test]
+    fn attachments_round_trip() {
+        let mut draft = Draft::new("iCloud");
+        draft.to = "zoe@example.ch".into();
+        draft.body = "See attached.".into();
+        let pdf = b"%PDF-1.4 not really".to_vec();
+        draft.attachments = vec![
+            Attachment::new("report.pdf".into(), pdf.clone()),
+            Attachment::new("notes".into(), b"plain".to_vec()),
+        ];
+        assert_eq!(draft.attachments[0].content_type, "application/pdf");
+        assert_eq!(
+            draft.attachments[1].content_type,
+            "application/octet-stream"
+        );
+
+        let raw = draft.build(&account()).unwrap().formatted();
+        assert!(String::from_utf8_lossy(&raw).contains("multipart/mixed"));
+        let back = attachments_of(&raw);
+        assert_eq!(back.len(), 2);
+        assert_eq!(back[0].name, "report.pdf");
+        assert_eq!(back[0].content_type, "application/pdf");
+        assert_eq!(back[0].data, pdf);
     }
 
     #[test]
