@@ -5,7 +5,7 @@
 
 use jiff::Timestamp;
 use jiff::tz::TimeZone;
-use lettre::message::{Mailbox, Mailboxes, header::ContentType};
+use lettre::message::{Mailbox, Mailboxes, MultiPart};
 use lettre::transport::smtp::authentication::Credentials;
 use lettre::{AsyncSmtpTransport, AsyncTransport, Tokio1Executor};
 
@@ -136,10 +136,32 @@ impl Draft {
             let id = format!("<{}>", id.trim_matches(['<', '>']));
             builder = builder.in_reply_to(id.clone()).references(id);
         }
-        Ok(builder
-            .header(ContentType::TEXT_PLAIN)
-            .body(self.body.clone())?)
+        Ok(builder.multipart(MultiPart::alternative_plain_html(
+            self.body.clone(),
+            markdown_to_html(&self.body),
+        ))?)
     }
+}
+
+/// The body is written as Markdown and sent both as typed (text/plain) and
+/// rendered (text/html). Single line breaks stay line breaks, as people
+/// expect in mail, and raw HTML is shown as text rather than passed through.
+pub fn markdown_to_html(markdown: &str) -> String {
+    use pulldown_cmark::{Event, Options, Parser, html};
+
+    let options =
+        Options::ENABLE_STRIKETHROUGH | Options::ENABLE_TABLES | Options::ENABLE_TASKLISTS;
+    let events = Parser::new_ext(markdown, options).map(|event| match event {
+        Event::SoftBreak => Event::HardBreak,
+        Event::Html(raw) | Event::InlineHtml(raw) => Event::Text(raw),
+        other => other,
+    });
+    let mut body = String::new();
+    html::push_html(&mut body, events);
+    format!(
+        "<!DOCTYPE html>\n<html><head><meta charset=\"utf-8\"></head>\
+         <body style=\"font-family: -apple-system, system-ui, sans-serif; line-height: 1.5\">\n{body}</body></html>\n"
+    )
 }
 
 /// Sends `draft` from `account` and saves a copy to its sent folder.
@@ -321,7 +343,10 @@ mod tests {
     fn reply_honours_reply_to() {
         let mut m = original();
         m.reply_to = vec![addr("", "list@example.ch")];
-        assert_eq!(Draft::reply(&m, "iCloud", "me@example.ch").to, "list@example.ch");
+        assert_eq!(
+            Draft::reply(&m, "iCloud", "me@example.ch").to,
+            "list@example.ch"
+        );
     }
 
     #[test]
@@ -392,6 +417,31 @@ mod tests {
             raw.contains("@example.ch>\r\n"),
             "message id uses sender domain"
         );
+    }
+
+    #[test]
+    fn markdown_becomes_html_with_line_breaks() {
+        let html = markdown_to_html(
+            "Hi **Zoe**,\nsee *you*\n\n- a\n- b\n\n> quoted\n\n<script>x</script>",
+        );
+        assert!(html.contains("Hi <strong>Zoe</strong>,<br />\nsee <em>you</em>"));
+        assert!(html.contains("<li>a</li>"));
+        assert!(html.contains("<blockquote>"));
+        assert!(!html.contains("<script>"), "raw HTML is escaped");
+        assert!(html.contains("&lt;script&gt;"));
+    }
+
+    #[test]
+    fn sends_plain_and_html() {
+        let mut draft = Draft::new("iCloud");
+        draft.to = "zoe@example.ch".into();
+        draft.body = "**bold**".into();
+        let raw = String::from_utf8(draft.build(&account()).unwrap().formatted()).unwrap();
+        assert!(raw.contains("multipart/alternative"));
+        assert!(raw.contains("Content-Type: text/plain; charset=utf-8"));
+        assert!(raw.contains("Content-Type: text/html; charset=utf-8"));
+        assert!(raw.contains("**bold**"));
+        assert!(raw.contains("<strong>bold</strong>"));
     }
 
     #[test]

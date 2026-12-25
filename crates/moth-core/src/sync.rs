@@ -181,9 +181,13 @@ fn to_new_message(fetch: &async_imap::types::Fetch) -> Option<NewMessage> {
         .map(|m| addresses(m.from()))
         .and_then(|list| list.into_iter().next())
         .unwrap_or_default();
-    let list = |get: for<'a> fn(&'a mail_parser::Message<'a>) -> Option<mail_parser::AddressList<'a>>| {
-        parsed.as_ref().map(|m| addresses(get(m))).unwrap_or_default()
-    };
+    let list =
+        |get: for<'a> fn(&'a mail_parser::Message<'a>) -> Option<mail_parser::AddressList<'a>>| {
+            parsed
+                .as_ref()
+                .map(|m| addresses(get(m)))
+                .unwrap_or_default()
+        };
     let attachments = parsed
         .as_ref()
         .map(|m| {

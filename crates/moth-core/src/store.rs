@@ -341,11 +341,7 @@ impl Store {
                     to: decode_addresses(&r.get::<_, String>(11)?),
                     cc: decode_addresses(&r.get::<_, String>(12)?),
                     reply_to: decode_addresses(&r.get::<_, String>(13)?),
-                    attachments: r
-                        .get::<_, String>(14)?
-                        .lines()
-                        .map(str::to_owned)
-                        .collect(),
+                    attachments: r.get::<_, String>(14)?.lines().map(str::to_owned).collect(),
                     subject: r.get(5)?,
                     date: r.get(6)?,
                     seen: r.get(7)?,

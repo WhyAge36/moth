@@ -138,6 +138,7 @@ impl Composer {
 
         let body = text_editor(&self.body)
             .id(field_id(id, "body"))
+            .placeholder("Write here. Markdown works: **bold**, *italic*, lists, links.")
             .on_action(move |a| Msg::ComposerEdit(id, Field::Body(a)))
             .key_binding(move |press| {
                 let command = press.modifiers.command();
