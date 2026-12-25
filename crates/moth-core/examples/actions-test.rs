@@ -93,4 +93,43 @@ async fn main() {
         .unwrap();
     s.logout().await.ok();
     println!("in Deleted Messages: {}", !found.is_empty());
+
+    // Undo: find it in trash through sync, restore it, delete it again.
+    sync::sync_account(account, &mut store, 1).await.unwrap();
+    let in_trash = store
+        .messages()
+        .unwrap()
+        .into_iter()
+        .find(|m| m.subject == subject && m.folder == moth_core::model::Folder::Trash)
+        .expect("synced in trash");
+    let trashed = store.locate(in_trash.id).unwrap().unwrap();
+    actions::apply(
+        account,
+        &[Action {
+            target: trashed,
+            change: Change::Restore(moth_core::model::Folder::Inbox),
+        }],
+    )
+    .await
+    .unwrap();
+    sync::sync_account(account, &mut store, 1).await.unwrap();
+    let back = store
+        .messages()
+        .unwrap()
+        .into_iter()
+        .find(|m| m.subject == subject)
+        .expect("still there");
+    println!("restored: now in {:?}", back.folder);
+    assert_eq!(back.folder, moth_core::model::Folder::Inbox);
+    let again = store.locate(back.id).unwrap().unwrap();
+    actions::apply(
+        account,
+        &[Action {
+            target: again,
+            change: Change::Delete,
+        }],
+    )
+    .await
+    .unwrap();
+    println!("deleted again (left in the bin)");
 }
