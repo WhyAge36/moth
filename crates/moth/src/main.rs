@@ -82,6 +82,15 @@ pub(crate) fn window_settings() -> window::Settings {
         decorations: false,
         ..settings
     };
+    // Matches the desktop entry, so the dock shows Moth's icon.
+    #[cfg(any(target_os = "linux", target_os = "freebsd", target_os = "openbsd"))]
+    let settings = window::Settings {
+        platform_specific: window::settings::PlatformSpecific {
+            application_id: "moth".into(),
+            ..Default::default()
+        },
+        ..settings
+    };
     settings
 }
 

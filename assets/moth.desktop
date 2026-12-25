@@ -1,0 +1,11 @@
+[Desktop Entry]
+Type=Application
+Name=Moth
+GenericName=Mail
+Comment=A minimal, fast mail client
+Exec=moth
+Icon=moth
+Terminal=false
+Categories=Network;Email;
+Keywords=mail;email;imap;
+StartupWMClass=moth

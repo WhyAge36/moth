@@ -18,6 +18,10 @@ are listed at the top of Sent. Without a config it shows demo mail.
 
 ## Install with home-manager
 
+The package is a normal app: `Moth.app` on macOS (home-manager links it into
+`~/Applications/Home Manager Apps`), and a desktop entry with icon on Linux.
+`nix build` alone gives the same in `result/`.
+
 ```nix
 # flake inputs
 moth.url = "path:/path/to/moth";
