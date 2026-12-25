@@ -113,6 +113,8 @@ struct Moth {
     sending: bool,
     main_window: window::Id,
     composers: BTreeMap<window::Id, Composer>,
+    /// The last deleted mail, for undo: account, Message-ID and folder.
+    last_delete: Option<(String, String, Folder)>,
     /// Accounts the server reported changes for while a sync was running.
     remote_pending: std::collections::BTreeSet<String>,
 }
@@ -190,6 +192,10 @@ enum Msg {
     /// Close the compose window without saving, and delete its saved draft.
     DiscardDraft(window::Id),
     DraftSaved(String, Result<(), String>),
+    /// Mark the selected mail unread, or read again.
+    ToggleSeen,
+    /// Bring the last deleted mail back from the bin.
+    Undo,
     /// A link in a body was clicked.
     Link(String),
     /// The server says this account's mail changed, or it is time to look.
@@ -226,6 +232,7 @@ impl Moth {
             main_window,
             composers: BTreeMap::new(),
             remote_pending: Default::default(),
+            last_delete: None,
         };
 
         // A missing config is not an error: Moth shows demo mail until accounts
@@ -520,6 +527,8 @@ impl Moth {
             Change::Flagged(on) => message.flagged = on,
             Change::Delete if message.folder == Folder::Trash => return Task::none(),
             Change::Delete => message.folder = Folder::Trash,
+            Change::Restore(_) if message.folder != Folder::Trash => return Task::none(),
+            Change::Restore(folder) => message.folder = folder,
         }
 
         // Demo mode: local only.
@@ -539,7 +548,7 @@ impl Moth {
             Change::Flagged(on) => store.set_flagged(id, on),
             // The message reappears in trash, under its new UID, with the
             // sync that follows the delete.
-            Change::Delete => store.forget(id),
+            Change::Delete | Change::Restore(_) => store.forget(id),
         };
         if let Err(e) = stored {
             self.status = Some(e.to_string());
@@ -577,7 +586,9 @@ impl Moth {
             async move {
                 let mut results = Vec::new();
                 for (account, actions) in batches {
-                    let deletes = actions.iter().any(|a| a.change == Change::Delete);
+                    let deletes = actions
+                        .iter()
+                        .any(|a| matches!(a.change, Change::Delete | Change::Restore(_)));
                     let error = actions::apply(&account, &actions)
                         .await
                         .err()
@@ -677,6 +688,39 @@ impl Moth {
                 }
                 Err(e) => self.status = Some(e),
             },
+            Msg::ToggleSeen => {
+                if let Some(m) = self.selected() {
+                    let (id, seen) = (m.id, m.seen);
+                    return self.change(id, Change::Seen(!seen));
+                }
+            }
+            Msg::Undo => {
+                let Some((account, message_id, folder)) = self.last_delete.clone() else {
+                    return Task::none();
+                };
+                // The mail is in the bin under a new UID once the sync after
+                // the delete has run.
+                let in_trash = self.messages.iter().find(|m| {
+                    m.account == account
+                        && m.folder == Folder::Trash
+                        && m.message_id.as_deref() == Some(message_id.as_str())
+                });
+                let Some(id) = in_trash.map(|m| m.id) else {
+                    self.status = Some("Still moving it to the bin; undo in a moment".into());
+                    return Task::none();
+                };
+                self.last_delete = None;
+                self.status = None;
+                let task = self.change(id, Change::Restore(folder));
+                self.folder = if folder == Folder::Drafts {
+                    Folder::Sent
+                } else {
+                    folder
+                };
+                self.search = None;
+                self.selected = Some(id);
+                return task;
+            }
             Msg::Link(target) => {
                 if let Some(address) = target.strip_prefix("mailto:") {
                     let mut draft = Draft::new(&self.compose_account());
@@ -743,6 +787,10 @@ impl Moth {
                     return self.discard_draft(id);
                 }
                 let next = self.neighbour_after_removal();
+                if let Some(message_id) = &message.message_id {
+                    self.last_delete =
+                        Some((message.account.clone(), message_id.clone(), message.folder));
+                }
                 let task = self.change(id, Change::Delete);
                 self.selected = next;
                 return task;
@@ -1042,6 +1090,8 @@ impl Moth {
             Key::Character("s") => Msg::ToggleFlag,
             Key::Character("r") => Msg::Reply,
             Key::Character("a") => Msg::ReplyAll,
+            Key::Character("u") => Msg::ToggleSeen,
+            Key::Character("z") => Msg::Undo,
             Key::Character("f") => Msg::Forward,
             Key::Character("c") => Msg::Compose,
             Key::Character("e") => Msg::ToggleExpand,
@@ -1582,6 +1632,7 @@ mod tests {
             main_window: window::Id::unique(),
             composers: BTreeMap::new(),
             remote_pending: Default::default(),
+            last_delete: None,
         };
         moth.reload();
         moth.select_first();

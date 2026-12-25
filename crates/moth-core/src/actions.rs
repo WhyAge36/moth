@@ -19,6 +19,8 @@ pub enum Change {
     /// Move to the server's trash folder. Does nothing for mail already in
     /// trash: the server decides when trash is emptied.
     Delete,
+    /// Move mail out of trash back to this folder (undo of a delete).
+    Restore(Folder),
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -61,21 +63,35 @@ async fn apply_in(
     let can_move = capabilities.has_str("MOVE");
     let can_uid_expunge = capabilities.has_str("UIDPLUS");
 
-    let trash = if actions.iter().any(|a| a.change == Change::Delete) {
-        resolve_folders(session, account)
-            .await?
-            .into_iter()
-            .find(|(role, _)| *role == Folder::Trash)
-            .map(|(_, name)| name)
+    let moves = actions
+        .iter()
+        .any(|a| matches!(a.change, Change::Delete | Change::Restore(_)));
+    let folders = if moves {
+        resolve_folders(session, account).await?
     } else {
-        None
+        Vec::new()
+    };
+    let folder_name = |role: Folder| {
+        folders
+            .iter()
+            .find(|(r, _)| *r == role)
+            .map(|(_, name)| name.clone())
+            .unwrap_or_else(|| match role {
+                Folder::Sent => account.folders.sent.clone(),
+                Folder::Trash => account.folders.trash.clone(),
+                Folder::Drafts => account.folders.drafts.clone(),
+                Folder::Inbox | Folder::Flagged => account.folders.inbox.clone(),
+            })
     };
 
     let mut selected: Option<&str> = None;
     for action in actions {
         let target = &action.target;
-        if target.role == Folder::Trash && action.change == Change::Delete {
-            continue;
+        // Deleting from trash and restoring outside it do nothing.
+        match action.change {
+            Change::Delete if target.role == Folder::Trash => continue,
+            Change::Restore(_) if target.role != Folder::Trash => continue,
+            _ => {}
         }
         if selected != Some(target.folder.as_str()) {
             let mailbox = session.select(&target.folder).await?;
@@ -88,14 +104,17 @@ async fn apply_in(
         match action.change {
             Change::Seen(on) => store_flag(session, &uid, on, "\\Seen").await?,
             Change::Flagged(on) => store_flag(session, &uid, on, "\\Flagged").await?,
-            Change::Delete => {
-                let trash = trash.as_deref().unwrap_or(&account.folders.trash);
+            Change::Delete | Change::Restore(_) => {
+                let destination = match action.change {
+                    Change::Restore(role) => folder_name(role),
+                    _ => folder_name(Folder::Trash),
+                };
                 if can_move {
-                    session.uid_mv(&uid, trash).await?;
+                    session.uid_mv(&uid, &destination).await?;
                 } else if can_uid_expunge {
                     // COPY, mark deleted, then expunge exactly this UID. A plain
                     // EXPUNGE would also remove other mail marked \Deleted.
-                    session.uid_copy(&uid, trash).await?;
+                    session.uid_copy(&uid, &destination).await?;
                     store_flag(session, &uid, true, "\\Deleted").await?;
                     let _: Vec<_> = session.uid_expunge(&uid).await?.try_collect().await?;
                 } else {
