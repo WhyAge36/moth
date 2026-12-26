@@ -305,6 +305,8 @@ enum Msg {
     ListScrolled(scrollable::Viewport),
     /// The pointer entered (`true`) or left a row of the mail list.
     HoverRow(MessageId, bool),
+    /// A mail has been open for READ_AFTER: mark it read if it still is.
+    ReadAfterDelay(MessageId),
     /// Mark the selected mail unread, or read again.
     ToggleSeen,
     /// Bring the last deleted mail back from the bin.
@@ -868,10 +870,19 @@ impl Moth {
     }
 
     /// Shows a message the user chose and marks it as read.
+    /// Shows a message the user chose. It counts as read once it has been
+    /// open for a moment: stepping through the list does not mark
+    /// everything read on the way.
     fn open(&mut self, id: MessageId) -> Task<Msg> {
         self.selected = Some(id);
         match self.messages.iter().find(|m| m.id == id) {
-            Some(message) if !message.seen => self.change(id, Change::Seen(true)),
+            Some(message) if !message.seen => {
+                // Made lazily: the timer needs the runtime, which only
+                // exists once the task runs.
+                Task::perform(async { tokio::time::sleep(READ_AFTER).await }, move |()| {
+                    Msg::ReadAfterDelay(id)
+                })
+            }
             _ => Task::none(),
         }
     }
@@ -1193,6 +1204,13 @@ impl Moth {
                 }
             }
             Msg::HoverSheet(id) => self.view.hovered_sheet = id,
+            Msg::ReadAfterDelay(id) => {
+                let still_open = self.selected == Some(id);
+                let unread = self.messages.iter().any(|m| m.id == id && !m.seen);
+                if still_open && unread {
+                    return self.change(id, Change::Seen(true));
+                }
+            }
             Msg::HoverRow(id, inside) => {
                 if inside {
                     self.view.hovered = Some(id);
@@ -2195,8 +2213,14 @@ impl Moth {
             .style(style::pane)
             .into();
         };
+        // Your own mail needs no "More from": that would be your outbox.
+        let mine = self
+            .configs
+            .iter()
+            .any(|a| a.address.eq_ignore_ascii_case(&message.from.email));
         let others: Vec<&Message> = from_same_sender(message, &self.messages)
             .into_iter()
+            .filter(|_| !mine)
             .filter(|m| m.folder != Folder::Trash)
             // The same mail in another folder (say, sent to yourself) is
             // not more mail.
@@ -2451,6 +2475,10 @@ fn paper<'a>(sheet: impl Into<Element<'a, Msg>>) -> Element<'a, Msg> {
 
 /// Margin around the reader's sheets, for their shadows.
 const SHADOW_ROOM: f32 = 14.0;
+
+/// How long a mail must stay open to count as read. Stepping through the
+/// list with j/k takes well under this per mail; reading takes longer.
+const READ_AFTER: Duration = Duration::from_millis(1500);
 
 /// How long opening a mail animates.
 const OPEN_TIME: Duration = Duration::from_millis(320);
@@ -3482,6 +3510,21 @@ mod tests {
     }
 
     #[test]
+    fn stepping_past_a_mail_leaves_it_unread() {
+        let mut moth = moth_with_store();
+        let ids: Vec<MessageId> = moth.visible().iter().map(|m| m.id).collect();
+        let (first, second) = (ids[0], ids[1]);
+        let _ = moth.open(first);
+        let _ = moth.open(second);
+        // The first one's moment comes when it is no longer open.
+        let _ = moth.update(Msg::ReadAfterDelay(first));
+        let seen = |moth: &Moth, id| moth.messages.iter().find(|m| m.id == id).unwrap().seen;
+        assert!(!seen(&moth, first));
+        let _ = moth.update(Msg::ReadAfterDelay(second));
+        assert!(seen(&moth, second));
+    }
+
+    #[test]
     fn auto_selection_does_not_mark_read() {
         let moth = moth_with_store();
         let selected = moth.selected().unwrap();
@@ -3495,8 +3538,10 @@ mod tests {
         let mut moth = moth_with_store();
         let newer = moth.selected.unwrap();
 
-        // Opening marks read and starts sending.
+        // Opening marks read after a moment, and starts sending.
         let _ = moth.open(newer);
+        assert!(!moth.selected().unwrap().seen, "not at once");
+        let _ = moth.update(Msg::ReadAfterDelay(newer));
         assert!(moth.sending);
         assert!(moth.selected().unwrap().seen);
 

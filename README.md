@@ -50,7 +50,7 @@ Nix, write that file by hand (see `config.example.toml`) and check it with
 
 | Key | Action |
 |---|---|
-| `j` / `k`, arrows | next / previous mail (opening marks it read) |
+| `j` / `k`, arrows | next / previous mail (it counts as read after 1.5 s open) |
 | `/` | search, `Esc` to close |
 | `1`-`5` | inbox, sent, flagged, bin, drafts |
 | `[` / `]` | previous / next profile (or swipe sideways on the header or profile bar) |
@@ -63,3 +63,10 @@ Nix, write that file by hand (see `config.example.toml`) and check it with
 | `Cmd`+`Enter` | send (in a compose window) |
 | `Tab` / `Shift`+`Tab` | next / previous field in compose (takes an address suggestion when one shows) |
 | `Esc`, `Cmd`+`W` | close the compose window; asks to save or discard if anything was written |
+
+## Later
+
+Ideas kept for after v1:
+
+- Configurable keys, set in the config (and from home-manager), for people
+  who want other shortcuts than the defaults above.
