@@ -340,21 +340,42 @@ fn clean(body: &str) -> String {
 
 /// Inline formatting: `**bold**`, `*italic*`/`_italic_`, and links. A link
 /// in brackets after its label (`Read more [https://…]`) becomes a small
-/// arrow, and long bare URLs show only their site.
+/// arrow, and long bare URLs show only their site. Emphasis is matched over
+/// the whole paragraph, across line breaks and around links (a link inside
+/// `**…**` is bold); a `**` left without a partner is dropped, not shown.
 pub fn runs(text: &str) -> Vec<Run> {
-    let mut out: Vec<Run> = Vec::new();
+    let mut atoms: Vec<Atom> = Vec::new();
     for (link, piece) in markdown_links(text) {
         match link {
-            Some(target) => out.push(Run {
-                text: piece.to_owned(),
-                link: Some(target.to_owned()),
-                ..Run::default()
-            }),
-            None => plain_runs(piece, &mut out),
+            Some(target) => {
+                // `[**Label**](url)`: the label is bold.
+                let (label, bold) =
+                    match piece.strip_prefix("**").and_then(|l| l.strip_suffix("**")) {
+                        Some(inner) if !inner.is_empty() => (inner, true),
+                        _ => (piece, false),
+                    };
+                atoms.push(Atom::Link {
+                    text: label.to_owned(),
+                    target: target.to_owned(),
+                    bold,
+                });
+            }
+            None => plain_atoms(piece, &mut atoms),
         }
     }
+    let mut out = emphasis(&atoms);
     out.retain(|r| !r.text.is_empty());
     out
+}
+
+/// Text with its links found, before emphasis is applied.
+enum Atom {
+    Text(String),
+    Link {
+        text: String,
+        target: String,
+        bold: bool,
+    },
 }
 
 /// Splits out `[label](url)` links, as HTML mail is converted to.
@@ -394,7 +415,7 @@ fn markdown_links(text: &str) -> Vec<(Option<&str>, &str)> {
     out
 }
 
-fn plain_runs(text: &str, out: &mut Vec<Run>) {
+fn plain_atoms(text: &str, out: &mut Vec<Atom>) {
     for piece in links::split(text) {
         match piece {
             links::Piece::Link { text, target } => {
@@ -404,35 +425,39 @@ fn plain_runs(text: &str, out: &mut Vec<Run>) {
                     short_url(text)
                 };
                 // `[url]` / `<url>` right after a label: drop the brackets.
-                if let Some(last) = out.last_mut()
-                    && last.link.is_none()
-                    && (last.text.ends_with('[') || last.text.ends_with('<'))
+                if let Some(Atom::Text(last)) = out.last_mut()
+                    && (last.ends_with('[') || last.ends_with('<'))
                 {
-                    last.text.pop();
-                    if last.text.ends_with(' ') && !last.text.trim().is_empty() {
-                        last.text.pop();
-                        last.text.push('\u{a0}');
+                    last.pop();
+                    if last.ends_with(' ') && !last.trim().is_empty() {
+                        last.pop();
+                        last.push('\u{a0}');
                     }
-                    out.push(Run {
+                    out.push(Atom::Link {
                         text: "\u{2197}".into(),
-                        link: Some(target),
-                        ..Run::default()
+                        target,
+                        bold: false,
                     });
                     continue;
                 }
-                out.push(Run {
+                out.push(Atom::Link {
                     text: label,
-                    link: Some(target),
-                    ..Run::default()
+                    target,
+                    bold: false,
                 });
             }
             links::Piece::Text(t) => {
                 // A closing bracket left over from `[url]`.
                 let t = match out.last() {
-                    Some(r) if r.text == "\u{2197}" => t.strip_prefix([']', '>']).unwrap_or(t),
+                    Some(Atom::Link { text, .. }) if text == "\u{2197}" => {
+                        t.strip_prefix([']', '>']).unwrap_or(t)
+                    }
                     _ => t,
                 };
-                out.extend(emphasis(t));
+                match out.last_mut() {
+                    Some(Atom::Text(last)) => last.push_str(t),
+                    _ => out.push(Atom::Text(t.to_owned())),
+                }
             }
         }
     }
@@ -454,58 +479,125 @@ fn short_url(url: &str) -> String {
     }
 }
 
-fn emphasis(text: &str) -> Vec<Run> {
-    let mut out = Vec::new();
-    let mut plain = String::new();
-    let mut rest = text;
-    while !rest.is_empty() {
-        let found = ["**", "__", "*", "_"].iter().find_map(|mark| {
-            let after = rest.strip_prefix(mark)?;
-            // Only at a word start, and with text right after the marker.
-            let starts_word = plain
-                .chars()
-                .next_back()
-                .is_none_or(|c| !c.is_alphanumeric());
-            if !starts_word || after.starts_with(char::is_whitespace) {
-                return None;
-            }
-            let end = after.find(mark)?;
-            let inner = &after[..end];
-            let closes_word = after[end + mark.len()..]
-                .chars()
-                .next()
-                .is_none_or(|c| !c.is_alphanumeric());
-            (!inner.is_empty() && !inner.ends_with(' ') && !inner.contains('\n') && closes_word)
-                .then_some((mark.len() == 2, inner, mark.len() * 2 + inner.len()))
-        });
-        match found {
-            Some((bold, inner, used)) => {
-                if !plain.is_empty() {
-                    out.push(Run {
-                        text: std::mem::take(&mut plain),
-                        ..Run::default()
-                    });
-                }
-                out.push(Run {
-                    text: inner.to_owned(),
-                    bold,
-                    italic: !bold,
-                    ..Run::default()
-                });
-                rest = &rest[used..];
-            }
-            None => {
-                let c = rest.chars().next().expect("not empty");
-                plain.push(c);
-                rest = &rest[c.len_utf8()..];
-            }
+/// One character of a paragraph, or a whole link.
+#[derive(Clone, Copy)]
+enum Item<'a> {
+    Char(char),
+    Link(&'a str, &'a str, bool),
+}
+
+impl Item<'_> {
+    fn is(self, c: char) -> bool {
+        matches!(self, Item::Char(x) if x == c)
+    }
+
+    fn is_space(self) -> bool {
+        matches!(self, Item::Char(c) if c.is_whitespace())
+    }
+
+    /// Letters and digits: a marker next to one is inside a word
+    /// (`snake_case`, `Leser*innen`), not emphasis.
+    fn is_word(self) -> bool {
+        matches!(self, Item::Char(c) if c.is_alphanumeric())
+    }
+}
+
+/// The emphasis marker starting at `i`: its character and length (1 or 2).
+fn marker_at(items: &[Item], i: usize) -> Option<(char, usize)> {
+    let c = ['*', '_'].into_iter().find(|&c| items[i].is(c))?;
+    // The second half of a pair is not a marker of its own.
+    if i > 0 && items[i - 1].is(c) {
+        return None;
+    }
+    let double = items.get(i + 1).is_some_and(|it| it.is(c));
+    Some((c, if double { 2 } else { 1 }))
+}
+
+fn emphasis(atoms: &[Atom]) -> Vec<Run> {
+    let mut items: Vec<Item> = Vec::new();
+    for atom in atoms {
+        match atom {
+            Atom::Text(t) => items.extend(t.chars().map(Item::Char)),
+            Atom::Link { text, target, bold } => items.push(Item::Link(text, target, *bold)),
         }
     }
-    if !plain.is_empty() {
-        out.push(Run {
-            text: plain,
-            ..Run::default()
-        });
+    let n = items.len();
+    let mut hidden = vec![false; n];
+    let mut bold = vec![false; n];
+    let mut italic = vec![false; n];
+
+    let mut i = 0;
+    while i < n {
+        let Some((mark, len)) = marker_at(&items, i).filter(|_| !hidden[i]) else {
+            i += 1;
+            continue;
+        };
+        // Opens at a word start, with text right after it; closes after
+        // text, at a word end.
+        let opens = (i == 0 || !items[i - 1].is_word())
+            && items.get(i + len).is_some_and(|it| !it.is_space());
+        let close = if opens {
+            (i + len + 1..n).find(|&j| {
+                !hidden[j]
+                    && marker_at(&items, j) == Some((mark, len))
+                    && !items[j - 1].is_space()
+                    && items.get(j + len).is_none_or(|it| !it.is_word())
+            })
+        } else {
+            None
+        };
+        match close {
+            Some(j) => {
+                hidden[i..i + len].fill(true);
+                hidden[j..j + len].fill(true);
+                let flags = if len == 2 { &mut bold } else { &mut italic };
+                flags[i + len..j].fill(true);
+            }
+            // A lone `**` is left over from formatting, never meant to be
+            // read. Between two words it stood in for a lost space.
+            None if len == 2 && mark == '*' => {
+                let joined = i > 0
+                    && !items[i - 1].is_space()
+                    && !items[i - 1].is('(')
+                    && items.get(i + 2).is_some_and(|it| it.is_word());
+                if joined {
+                    items[i] = Item::Char(' ');
+                    hidden[i + 1] = true;
+                } else {
+                    hidden[i..i + 2].fill(true);
+                }
+            }
+            None => {}
+        }
+        i += len;
+    }
+
+    let mut out: Vec<Run> = Vec::new();
+    for (k, item) in items.iter().enumerate() {
+        if hidden[k] {
+            continue;
+        }
+        match *item {
+            Item::Link(text, target, strong) => out.push(Run {
+                text: text.to_owned(),
+                bold: bold[k] || strong,
+                italic: italic[k],
+                link: Some(target.to_owned()),
+            }),
+            Item::Char(c) => match out.last_mut() {
+                Some(last)
+                    if last.link.is_none() && last.bold == bold[k] && last.italic == italic[k] =>
+                {
+                    last.text.push(c);
+                }
+                _ => out.push(Run {
+                    text: c.into(),
+                    bold: bold[k],
+                    italic: italic[k],
+                    link: None,
+                }),
+            },
+        }
     }
     out
 }
@@ -669,6 +761,50 @@ mod tests {
                 (" word, snake_case_name stays", false, false),
             ]
         );
+    }
+
+    fn styled(text: &str) -> Vec<(String, bool, bool, bool)> {
+        runs(text)
+            .into_iter()
+            .map(|r| (r.text, r.bold, r.italic, r.link.is_some()))
+            .collect()
+    }
+
+    #[test]
+    fn emphasis_wraps_links_and_lines() {
+        assert_eq!(
+            styled("Nr. **[1](https://x)**!"),
+            [
+                ("Nr. ".into(), false, false, false),
+                ("1".into(), true, false, true),
+                ("!".into(), false, false, false),
+            ]
+        );
+        assert_eq!(styled("*a\nb*"), [("a\nb".into(), false, true, false)]);
+        assert_eq!(
+            styled("*Seestr. 5\n2500 Biel*"),
+            [("Seestr. 5\n2500 Biel".into(), false, true, false)]
+        );
+    }
+
+    #[test]
+    fn unmatched_markers_are_dropped() {
+        let text: String = runs("bequem [online](https://x.ch)**durch die Welt")
+            .iter()
+            .map(|r| r.text.as_str())
+            .collect();
+        assert_eq!(text, "bequem online durch die Welt");
+        let text: String = runs("**Wann: 13 Uhr")
+            .iter()
+            .map(|r| r.text.as_str())
+            .collect();
+        assert_eq!(text, "Wann: 13 Uhr");
+        // Markers inside words stay: they are not formatting.
+        let text: String = runs("Leser*innen und snake_case")
+            .iter()
+            .map(|r| r.text.as_str())
+            .collect();
+        assert_eq!(text, "Leser*innen und snake_case");
     }
 
     #[test]
