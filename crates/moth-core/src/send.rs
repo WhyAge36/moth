@@ -337,9 +337,11 @@ pub fn attachments_of(raw: &[u8]) -> Vec<Attachment> {
         .collect()
 }
 
-/// Splits on commas and semicolons; accepts `a@b.c` and `Name <a@b.c>`.
+/// Splits on commas and semicolons outside quotes and angle brackets;
+/// accepts `a@b.c`, `Name <a@b.c>` and `"Last, First" <a@b.c>`.
 pub fn parse_addresses(text: &str) -> Result<Vec<Mailbox>, SendError> {
-    text.split([',', ';'])
+    split_addresses(text)
+        .into_iter()
         .map(str::trim)
         .filter(|part| !part.is_empty())
         .map(|part| {
@@ -347,6 +349,35 @@ pub fn parse_addresses(text: &str) -> Result<Vec<Mailbox>, SendError> {
                 .map_err(|_| SendError::Address(part.to_owned()))
         })
         .collect()
+}
+
+/// The separate addresses in a field: split at `,` and `;`, but not inside
+/// a quoted display name or angle brackets.
+fn split_addresses(text: &str) -> Vec<&str> {
+    let mut parts = Vec::new();
+    let mut start = 0;
+    let mut quoted = false;
+    let mut escaped = false;
+    let mut angle = 0u32;
+    for (i, c) in text.char_indices() {
+        if escaped {
+            escaped = false;
+            continue;
+        }
+        match c {
+            '\\' if quoted => escaped = true,
+            '"' => quoted = !quoted,
+            '<' if !quoted => angle += 1,
+            '>' if !quoted => angle = angle.saturating_sub(1),
+            ',' | ';' if !quoted && angle == 0 => {
+                parts.push(&text[start..i]);
+                start = i + 1;
+            }
+            _ => {}
+        }
+    }
+    parts.push(&text[start..]);
+    parts
 }
 
 fn reply_recipients(original: &Message, me: &str) -> Vec<Address> {
@@ -639,6 +670,28 @@ mod tests {
         let groups: Vec<_> = uuid.split('-').map(str::len).collect();
         assert_eq!(groups, [8, 4, 4, 4, 12]);
         assert_eq!(&uuid[14..15], "4");
+    }
+
+    #[test]
+    fn quoted_names_with_commas_stay_one_address() {
+        let parsed =
+            parse_addresses("\"Keller, Zoe\" <zoe@x.ch>; luca@x.ch, \"A \\\"B; C\\\"\" <a@x.ch>,")
+                .unwrap();
+        let emails: Vec<String> = parsed.iter().map(|m| m.email.to_string()).collect();
+        assert_eq!(emails, ["zoe@x.ch", "luca@x.ch", "a@x.ch"]);
+        assert_eq!(parsed[0].name.as_deref(), Some("Keller, Zoe"));
+
+        // What format_addresses writes reads back the same.
+        let zoe = Address {
+            name: Some("Keller, Zoe".into()),
+            email: "zoe@x.ch".into(),
+        };
+        let typed = format_addresses(&[zoe.clone(), zoe]);
+        assert_eq!(parse_addresses(&typed).unwrap().len(), 2);
+
+        let mut draft = Draft::new("iCloud");
+        draft.to = "\"Keller, Zoe\" <zoe@x.ch>".into();
+        assert!(draft.build(&account()).is_ok());
     }
 
     #[test]
