@@ -149,8 +149,9 @@ impl Store {
         Ok(Self { conn })
     }
 
-    /// Records the server folder for a role. If the server's UIDVALIDITY
-    /// changed, the UIDs we stored are meaningless, so the folder is emptied.
+    /// Records the server folder for a role. If the server's UIDVALIDITY or
+    /// the folder itself changed (say the server now reports another trash
+    /// folder), the UIDs we stored are meaningless, so the folder is emptied.
     /// Returns the folder id.
     pub fn folder(
         &mut self,
@@ -160,16 +161,16 @@ impl Store {
         uidvalidity: Option<u32>,
     ) -> Result<i64, StoreError> {
         let tx = self.conn.transaction()?;
-        let existing: Option<(i64, Option<u32>)> = tx
+        let existing: Option<(i64, String, Option<u32>)> = tx
             .query_row(
-                "SELECT id, uidvalidity FROM folders WHERE account = ?1 AND role = ?2",
+                "SELECT id, name, uidvalidity FROM folders WHERE account = ?1 AND role = ?2",
                 params![account, role_name(role)],
-                |r| Ok((r.get(0)?, r.get(1)?)),
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
             )
             .optional()?;
         let id = match existing {
-            Some((id, old)) => {
-                if old != uidvalidity {
+            Some((id, old_name, old)) => {
+                if old != uidvalidity || old_name != name {
                     tx.execute("DELETE FROM messages WHERE folder_id = ?1", [id])?;
                 }
                 tx.execute(
@@ -496,5 +497,19 @@ mod tests {
         assert_eq!(store.uids(inbox).unwrap().len(), 1);
         store.folder("a", Folder::Inbox, "INBOX", Some(2)).unwrap();
         assert!(store.uids(inbox).unwrap().is_empty());
+    }
+
+    #[test]
+    fn renamed_folder_clears_role() {
+        let mut store = Store::open_in_memory().unwrap();
+        let trash = store.folder("a", Folder::Trash, "Trash", Some(1)).unwrap();
+        store.insert(trash, &[new(1, false)]).unwrap();
+        // Another folder that happens to have the same UIDVALIDITY.
+        let again = store
+            .folder("a", Folder::Trash, "Deleted Messages", Some(1))
+            .unwrap();
+        assert_eq!(again, trash);
+        assert!(store.uids(trash).unwrap().is_empty());
+        assert!(store.messages().unwrap().is_empty());
     }
 }
