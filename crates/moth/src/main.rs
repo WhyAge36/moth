@@ -1993,13 +1993,79 @@ fn save_download(name: &str, data: &[u8]) -> std::io::Result<std::path::PathBuf>
     std::fs::create_dir_all(&dir)?;
     let path = unique_path(&dir, &safe_file_name(name));
     std::fs::write(&path, data)?;
+    #[cfg(target_os = "macos")]
+    if let Err(e) = quarantine(&path) {
+        // Opening it unmarked would skip Gatekeeper's checks.
+        std::fs::remove_file(&path).ok();
+        return Err(e);
+    }
     Ok(path)
+}
+
+/// Marks a downloaded file as coming from the internet, as browsers do, so
+/// macOS checks it (Gatekeeper, the \"downloaded from\" prompt) before it
+/// runs or opens.
+#[cfg(target_os = "macos")]
+fn quarantine(path: &std::path::Path) -> std::io::Result<()> {
+    let status = std::process::Command::new("/usr/bin/xattr")
+        .arg("-w")
+        .arg("com.apple.quarantine")
+        .arg(quarantine_value(std::time::SystemTime::now()))
+        .arg(path)
+        .status()?;
+    if status.success() {
+        Ok(())
+    } else {
+        Err(std::io::Error::other(format!(
+            "could not mark it as downloaded (xattr {status})"
+        )))
+    }
+}
+
+/// The quarantine attribute: flags (downloaded, not yet approved), the time
+/// in hex seconds, and the app that downloaded it.
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+fn quarantine_value(at: std::time::SystemTime) -> String {
+    let seconds = at
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| d.as_secs());
+    format!("0083;{seconds:x};Moth;")
+}
+
+/// Invisible formatting characters (Unicode category Cf). Bidi overrides
+/// like U+202E can make "invoice\u{202E}fdp.exe" look like "invoiceexe.pdf".
+fn is_format_char(c: char) -> bool {
+    matches!(
+        c,
+        '\u{AD}'
+            | '\u{600}'..='\u{605}'
+            | '\u{61C}'
+            | '\u{6DD}'
+            | '\u{70F}'
+            | '\u{890}'..='\u{891}'
+            | '\u{8E2}'
+            | '\u{180E}'
+            | '\u{200B}'..='\u{200F}'
+            | '\u{202A}'..='\u{202E}'
+            | '\u{2060}'..='\u{2064}'
+            | '\u{2066}'..='\u{206F}'
+            | '\u{FEFF}'
+            | '\u{FFF9}'..='\u{FFFB}'
+            | '\u{110BD}'
+            | '\u{110CD}'
+            | '\u{13430}'..='\u{1343F}'
+            | '\u{1BCA0}'..='\u{1BCA3}'
+            | '\u{1D173}'..='\u{1D17A}'
+            | '\u{E0001}'
+            | '\u{E0020}'..='\u{E007F}'
+    )
 }
 
 /// A name sent by someone else, made safe to use as a file name.
 fn safe_file_name(name: &str) -> String {
     let cleaned: String = name
         .chars()
+        .filter(|&c| !is_format_char(c))
         .map(|c| {
             if c == '/' || c == '\\' || c.is_control() {
                 '_'
@@ -2597,12 +2663,46 @@ mod tests {
         assert_eq!(safe_file_name("../../etc/passwd"), "_.._etc_passwd");
         assert_eq!(safe_file_name(".hidden"), "hidden");
         assert_eq!(safe_file_name("  "), "attachment");
+        // Bidi tricks and other invisible characters go.
+        assert_eq!(safe_file_name("invoice\u{202E}fdp.exe"), "invoicefdp.exe");
+        assert_eq!(
+            safe_file_name("\u{200B}re\u{2066}port\u{FEFF}.pdf"),
+            "report.pdf"
+        );
+        assert_eq!(safe_file_name("\u{202E}"), "attachment");
+        // Ordinary letters stay.
+        assert_eq!(safe_file_name("Grüsse 日本.pdf"), "Grüsse 日本.pdf");
         let dir = std::env::temp_dir().join(format!("moth-test-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
         std::fs::write(dir.join("a.pdf"), b"").unwrap();
         std::fs::write(dir.join("a (2).pdf"), b"").unwrap();
         assert_eq!(unique_path(&dir, "a.pdf"), dir.join("a (3).pdf"));
         assert_eq!(unique_path(&dir, "b"), dir.join("b"));
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn quarantine_value_has_flags_hex_time_and_agent() {
+        let at = std::time::UNIX_EPOCH + Duration::from_secs(0x6789_abcd);
+        assert_eq!(quarantine_value(at), "0083;6789abcd;Moth;");
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn downloads_are_quarantined() {
+        let dir = std::env::temp_dir().join(format!("moth-quarantine-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("a.txt");
+        std::fs::write(&path, b"hi").unwrap();
+        quarantine(&path).unwrap();
+        let out = std::process::Command::new("/usr/bin/xattr")
+            .args(["-p", "com.apple.quarantine"])
+            .arg(&path)
+            .output()
+            .unwrap();
+        let value = String::from_utf8_lossy(&out.stdout);
+        assert!(value.starts_with("0083;"), "{value}");
+        assert!(value.trim_end().ends_with(";Moth;"), "{value}");
         std::fs::remove_dir_all(&dir).unwrap();
     }
 
