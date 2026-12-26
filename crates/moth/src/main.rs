@@ -20,7 +20,9 @@ use iced::widget::{
     Column, Space, button, column, container, mouse_area, operation, responsive, rich_text, row,
     rule, scrollable, space, span, text, text_input,
 };
-use std::collections::BTreeMap;
+use std::cell::RefCell;
+use std::collections::{BTreeMap, HashMap};
+use std::rc::Rc;
 use std::time::{Duration, Instant};
 
 use iced::event;
@@ -135,6 +137,42 @@ struct Moth {
     last_delete: Option<(String, String, Folder)>,
     /// Accounts the server reported changes for while a sync was running.
     remote_pending: std::collections::BTreeSet<String>,
+    /// Caches and small state that only the view uses.
+    view: ViewState,
+}
+
+/// What only drawing needs: parsed letters and search text, cached so a
+/// frame does not redo them, and the state of the list and animations.
+#[derive(Default)]
+struct ViewState {
+    /// Each body as drawn, parsed once per message.
+    letters: RefCell<HashMap<MessageId, Rc<Vec<letter::Shown>>>>,
+    /// Each message's searchable text, lowercased and without accents.
+    folded: RefCell<HashMap<MessageId, Rc<str>>>,
+}
+
+impl ViewState {
+    /// Forgets the caches; the messages were read again.
+    fn invalidate(&self) {
+        self.letters.borrow_mut().clear();
+        self.folded.borrow_mut().clear();
+    }
+
+    fn letter(&self, message: &Message) -> Rc<Vec<letter::Shown>> {
+        self.letters
+            .borrow_mut()
+            .entry(message.id)
+            .or_insert_with(|| Rc::new(letter::letter(&message.body, &message.subject)))
+            .clone()
+    }
+
+    fn folded(&self, message: &Message) -> Rc<str> {
+        self.folded
+            .borrow_mut()
+            .entry(message.id)
+            .or_insert_with(|| searchable(message).into())
+            .clone()
+    }
 }
 
 /// Turns a stream of horizontal scroll events into at most one profile switch
@@ -263,6 +301,7 @@ impl Moth {
             toast: None,
             now: Instant::now(),
             opened_at: None,
+            view: ViewState::default(),
         };
 
         // A missing config is not an error: Moth shows demo mail until accounts
@@ -339,6 +378,7 @@ impl Moth {
             Ok(messages) => self.messages = messages,
             Err(e) => self.status = Some(e.to_string()),
         }
+        self.view.invalidate();
         let me: Vec<&str> = self.configs.iter().map(|a| a.address.as_str()).collect();
         self.contacts = moth_core::model::contacts(&self.messages, &me);
         if self
@@ -629,13 +669,14 @@ impl Moth {
 
     /// The mail list for the current profile and folder, or for the search.
     fn visible(&self) -> Vec<&Message> {
+        let words = self.search.as_deref().map(query_words).unwrap_or_default();
         let mut list: Vec<&Message> = self
             .messages
             .iter()
             .filter(|m| self.in_profile(m))
             .filter(|m| match &self.search {
                 Some(query) if !query.is_empty() => {
-                    m.folder != Folder::Trash && matches_query(m, query)
+                    m.folder != Folder::Trash && contains_words(&self.view.folded(m), &words)
                 }
                 _ => match self.folder {
                     Folder::Flagged => m.flagged && m.folder != Folder::Trash,
@@ -1731,7 +1772,7 @@ impl Moth {
             let peek = if others.is_empty() { 0.0 } else { 120.0 };
             let min_height = (size.height - peek - SHADOW_ROOM).max(0.0);
 
-            let body = container(message_view(message, 28.0))
+            let body = container(message_view(message, 28.0, &self.view.letter(message)))
                 .padding(iced::Padding::new(30.0).top(0).bottom(36))
                 .max_width(720);
             // A row is as tall as its tallest child: the zero-width space
@@ -1786,12 +1827,25 @@ impl Moth {
                     )
                     .padding([4, 28]),
                 );
-                for other in &others {
+                for other in others.iter().take(MORE_FROM) {
                     sheets = sheets.push(
-                        container(container(message_view(other, 19.0)).max_width(720))
-                            .padding([30, 40])
-                            .width(Length::Fill)
-                            .style(style::sheet(0.5)),
+                        container(
+                            container(message_view(other, 19.0, &self.view.letter(other)))
+                                .max_width(720),
+                        )
+                        .padding([30, 40])
+                        .width(Length::Fill)
+                        .style(style::sheet(0.5)),
+                    );
+                }
+                if let Some(rest) = others.len().checked_sub(MORE_FROM).filter(|&n| n > 0) {
+                    sheets = sheets.push(
+                        container(
+                            text(format!("and {rest} more"))
+                                .size(12)
+                                .color(style::muted()),
+                        )
+                        .padding([4, 28]),
                     );
                 }
             }
@@ -1856,6 +1910,9 @@ fn unique_path(dir: &std::path::Path, name: &str) -> std::path::PathBuf {
         .find(|p| !p.exists())
         .expect("some name is free")
 }
+
+/// How many of the sender's other mails the reader shows below the open one.
+const MORE_FROM: usize = 10;
 
 /// Margin around the reader's sheets, for their shadows.
 const SHADOW_ROOM: f32 = 14.0;
@@ -1945,7 +2002,11 @@ fn sync_task(account: Account, recent_days: u32, store_path: std::path::PathBuf)
     )
 }
 
-fn message_view(message: &Message, subject_size: f32) -> Element<'_, Msg> {
+fn message_view<'a>(
+    message: &'a Message,
+    subject_size: f32,
+    letter: &[letter::Shown],
+) -> Element<'a, Msg> {
     let page = column![
         text(&message.subject)
             .size(subject_size)
@@ -2002,12 +2063,7 @@ fn message_view(message: &Message, subject_size: f32) -> Element<'_, Msg> {
             .vertical_spacing(6),
         )
     };
-    page.push(body_view(
-        &message.body,
-        subject_size < 20.0,
-        &message.subject,
-    ))
-    .into()
+    page.push(body_view(letter, subject_size < 20.0)).into()
 }
 
 /// "to Zoe, Luca and 3 more": who else got this mail, by first name.
@@ -2029,40 +2085,57 @@ fn recipients_line(message: &Message) -> String {
 /// The body as a letter: paragraphs, headings, quotes, lists and a quiet
 /// signature, with inline bold, italics and links. `compact` is for the
 /// sender's other mail below the open one.
-fn body_view(body: &str, compact: bool, subject: &str) -> Element<'static, Msg> {
+fn body_view(letter: &[letter::Shown], compact: bool) -> Element<'static, Msg> {
+    use letter::Shown;
     let size = if compact { 15.0 } else { 16.0 };
+    if letter.is_empty() {
+        return text("No text")
+            .size(size)
+            .font(italic(Weight::Normal))
+            .color(style::muted())
+            .into();
+    }
     let mut page = column![].spacing(if compact { 10 } else { 14 });
-    for block in letter::without_subject(letter::blocks(body), subject) {
+    for block in letter {
         let element: Element<'static, Msg> = match block {
-            letter::Block::Paragraph(text) => match letter::lone_link(&text) {
-                Some(letter::Lone::Url(label, target)) => {
-                    rich_text([span(label).color(style::muted()).link(target)])
-                        .size(size - 3.0)
-                        .on_link_click(Msg::Link)
-                        .into()
-                }
-                Some(letter::Lone::Action(label, target)) => {
-                    rich_text([span(format!("{label} \u{2192}"))
-                        .font(style::text(Weight::Semibold))
-                        .color(style::accent())
-                        .link(target)])
-                    .size(size)
-                    .line_height(1.6)
+            Shown::Url(label, target) => rich_text([span(label.clone())
+                .color(style::muted())
+                .link(target.clone())])
+            .size(size - 3.0)
+            .on_link_click(Msg::Link)
+            .into(),
+            Shown::Action(label, target) => rich_text([span(format!("{label} \u{2192}"))
+                .font(style::text(Weight::Semibold))
+                .color(style::accent())
+                .link(target.clone())])
+            .size(size)
+            .line_height(1.6)
+            .on_link_click(Msg::Link)
+            .into(),
+            // Newsletter furniture: small and quiet, links included.
+            Shown::Quiet(runs) => {
+                rich_text(spans(runs, style::muted(), style::muted(), Weight::Normal))
+                    .size(size - 3.0)
+                    .line_height(1.5)
                     .on_link_click(Msg::Link)
                     .into()
-                }
-                None => rich(&text, size, style::text_color()),
-            },
-            letter::Block::Heading(text) => container(
-                rich_text(spans(&text, style::text_color(), Weight::Bold))
-                    .size(size + 3.0)
-                    .line_height(1.35)
-                    .font(style::display(Weight::Bold))
-                    .on_link_click(Msg::Link),
+            }
+            Shown::Paragraph(runs) => rich(runs, size, style::text_color()),
+            Shown::Heading(runs) => container(
+                rich_text(spans(
+                    runs,
+                    style::text_color(),
+                    style::accent(),
+                    Weight::Bold,
+                ))
+                .size(size + 3.0)
+                .line_height(1.35)
+                .font(style::display(Weight::Bold))
+                .on_link_click(Msg::Link),
             )
             .padding(iced::Padding::new(0.0).top(6))
             .into(),
-            letter::Block::Quote(text) => container(rich(&text, size - 1.0, style::muted()))
+            Shown::Quote(runs) => container(rich(runs, size - 1.0, style::muted()))
                 .padding([10, 16])
                 .width(Length::Fill)
                 .style(|_theme: &Theme| container::Style {
@@ -2071,30 +2144,34 @@ fn body_view(body: &str, compact: bool, subject: &str) -> Element<'static, Msg> 
                     ..container::Style::default()
                 })
                 .into(),
-            letter::Block::List(numbered, items) => {
+            Shown::List(numbered, items) => {
                 column(items.iter().enumerate().map(|(i, item)| {
-                    let marker = if numbered {
-                        format!("{}.", i + 1)
+                    // A soft accent dash reads as a list without a heavy dot.
+                    let marker = if *numbered {
+                        text(format!("{}.", i + 1)).color(style::muted())
                     } else {
-                        "\u{2022}".into()
+                        text("\u{2013}").color(iced::Color {
+                            a: 0.6,
+                            ..style::accent()
+                        })
                     };
                     row![
-                        text(marker)
+                        marker
                             .size(size)
                             .line_height(1.6)
-                            .color(style::muted())
-                            .width(22),
+                            .font(style::text(Weight::Semibold))
+                            .width(24),
                         rich(item, size, style::text_color()),
                     ]
                     .into()
                 }))
-                .spacing(4)
+                .spacing(6)
                 .into()
             }
-            letter::Block::Rule => container(rule::horizontal(1).style(style::divider))
+            Shown::Rule => container(rule::horizontal(1).style(style::divider))
                 .padding([8, 0])
                 .into(),
-            letter::Block::Signature(text) => container(rich(&text, size - 2.0, style::faint()))
+            Shown::Signature(runs) => container(rich(runs, size - 2.0, style::muted()))
                 .padding(iced::Padding::new(0.0).top(6))
                 .into(),
         };
@@ -2104,21 +2181,28 @@ fn body_view(body: &str, compact: bool, subject: &str) -> Element<'static, Msg> 
 }
 
 /// One block of formatted text.
-fn rich(text: &str, size: f32, colour: iced::Color) -> Element<'static, Msg> {
-    rich_text(spans(text, colour, Weight::Normal))
+fn rich(runs: &[letter::Run], size: f32, colour: iced::Color) -> Element<'static, Msg> {
+    rich_text(spans(runs, colour, style::accent(), Weight::Normal))
         .size(size)
         .line_height(1.6)
         .on_link_click(Msg::Link)
         .into()
 }
 
+fn italic(weight: Weight) -> iced::Font {
+    iced::Font {
+        style: iced::font::Style::Italic,
+        ..style::text(weight)
+    }
+}
+
 fn spans(
-    text: &str,
+    runs: &[letter::Run],
     colour: iced::Color,
+    link: iced::Color,
     weight: Weight,
 ) -> Vec<iced::widget::text::Span<'static, String>> {
-    letter::runs(text)
-        .into_iter()
+    runs.iter()
         .map(|run| {
             let font = iced::Font {
                 weight: if run.bold { Weight::Bold } else { weight },
@@ -2129,9 +2213,9 @@ fn spans(
                 },
                 ..style::BODY
             };
-            let piece = span(run.text).font(font);
-            match run.link {
-                Some(target) => piece.color(style::accent()).link(target),
+            let piece = span(run.text.clone()).font(font);
+            match &run.link {
+                Some(target) => piece.color(link).link(target.clone()),
                 None => piece.color(colour),
             }
         })
@@ -2175,11 +2259,22 @@ fn initial(name: &str) -> String {
 /// Every word of the query must appear somewhere in the mail: subject,
 /// sender, recipients, attachment names or body. Case and accents do not
 /// matter, so "grusse" finds "Grüsse".
+#[cfg(test)]
 fn matches_query(message: &Message, query: &str) -> bool {
-    let words: Vec<String> = fold(query).split_whitespace().map(str::to_owned).collect();
-    if words.is_empty() {
-        return true;
-    }
+    contains_words(&searchable(message), &query_words(query))
+}
+
+/// The words of a search, folded like [`searchable`].
+fn query_words(query: &str) -> Vec<String> {
+    fold(query).split_whitespace().map(str::to_owned).collect()
+}
+
+fn contains_words(haystack: &str, words: &[String]) -> bool {
+    words.iter().all(|w| haystack.contains(w.as_str()))
+}
+
+/// Everything search looks at in a mail, folded for matching.
+fn searchable(message: &Message) -> String {
     let mut haystack = String::new();
     for part in [
         message.subject.as_str(),
@@ -2200,8 +2295,7 @@ fn matches_query(message: &Message, query: &str) -> bool {
         haystack.push('\n');
     }
     haystack.push_str(&message.body);
-    let haystack = fold(&haystack);
-    words.iter().all(|w| haystack.contains(w.as_str()))
+    fold(&haystack)
 }
 
 /// Lowercase without accents, for matching.
@@ -2317,6 +2411,7 @@ mod tests {
             toast: None,
             now: Instant::now(),
             opened_at: None,
+            view: ViewState::default(),
         };
         moth.reload();
         moth.select_first();

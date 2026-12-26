@@ -64,8 +64,61 @@ pub fn blocks(body: &str) -> Vec<Block> {
         (Some(a), Some(b)) => a == b,
         _ => false,
     });
+    // A list whose items are separated by blank lines is still one list.
+    out.dedup_by(|next, list| match (list, next) {
+        (Block::List(a, items), Block::List(b, more)) if a == b => {
+            items.append(more);
+            true
+        }
+        _ => false,
+    });
     promote_headings(&mut out);
     out
+}
+
+/// "Herzlich", "Liebe Grüsse", "…wünscht Ihnen": the line before a name.
+fn sign_off(text: &str) -> bool {
+    const STARTS: [&str; 22] = [
+        "herzlich",
+        "liebe grüsse",
+        "liebe grüße",
+        "liebi grüess",
+        "viele grüsse",
+        "viele grüße",
+        "beste grüsse",
+        "beste grüße",
+        "freundliche grüsse",
+        "freundliche grüße",
+        "mit freundlichen",
+        "gruss",
+        "gruß",
+        "lg",
+        "best",
+        "kind regards",
+        "regards",
+        "cheers",
+        "thanks",
+        "danke",
+        "merci",
+        "bis bald",
+    ];
+    let last = text.lines().last().unwrap_or_default().trim();
+    let lower = last.trim_end_matches([',', '.', '!']).trim().to_lowercase();
+    let starts = STARTS.iter().any(|s| {
+        lower.strip_prefix(s).is_some_and(|rest| {
+            rest.chars().next().is_none_or(|c| !c.is_alphabetic()) || *s == "herzlich"
+        })
+    });
+    starts
+        || [
+            "wünscht ihnen",
+            "wünscht dir",
+            "wünscht euch",
+            "wünschen ihnen",
+            "wishes you",
+        ]
+        .iter()
+        .any(|e| lower.ends_with(e))
 }
 
 /// Newsletters repeat the subject as a heading near the top; the reader
@@ -113,7 +166,11 @@ fn promote_headings(blocks: &mut [Block]) {
         let Block::Paragraph(text) = &blocks[i] else {
             continue;
         };
-        let next_is_long = matches!(&blocks[i + 1], Block::Paragraph(t) if t.chars().count() >= 80);
+        // Long as read: a button's tracking link does not count.
+        let next_is_long = matches!(&blocks[i + 1], Block::Paragraph(_))
+            && visible(&blocks[i + 1]).is_some_and(|t| t.chars().count() >= 80);
+        // "Ihr Buchladen Brunner Team" after "…wünscht Ihnen" signs the letter.
+        let after_sign_off = matches!(&blocks[i - 1], Block::Paragraph(t) if sign_off(t));
         let words = text.split_whitespace().count();
         let first = text
             .split_whitespace()
@@ -121,6 +178,8 @@ fn promote_headings(blocks: &mut [Block]) {
             .unwrap_or_default()
             .to_lowercase();
         let heading = next_is_long
+            && !after_sign_off
+            && !sign_off(text)
             && (1..=8).contains(&words)
             && text.chars().filter(|c| c.is_alphabetic()).count() >= 4
             && text.chars().count() <= 50
@@ -135,6 +194,15 @@ fn promote_headings(blocks: &mut [Block]) {
             && !GREETINGS.contains(&first.trim_matches(|c: char| !c.is_alphabetic()));
         if heading {
             blocks[i] = Block::Heading(text.clone());
+        }
+    }
+    // Bold or marked up as a heading, the name under a sign-off still
+    // belongs to it.
+    for i in 1..blocks.len() {
+        if let (Block::Paragraph(before), Block::Heading(name)) = (&blocks[i - 1], &blocks[i])
+            && sign_off(before)
+        {
+            blocks[i] = Block::Paragraph(name.clone());
         }
     }
 }
@@ -175,6 +243,120 @@ pub fn lone_link(text: &str) -> Option<Lone> {
         }
         _ => None,
     }
+}
+
+/// A block ready to draw, its inline formatting parsed.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Shown {
+    Paragraph(Vec<Run>),
+    Heading(Vec<Run>),
+    Quote(Vec<Run>),
+    List(bool, Vec<Vec<Run>>),
+    Rule,
+    Signature(Vec<Run>),
+    /// A bare URL on its own: label and target.
+    Url(String, String),
+    /// A lone labelled link, a button in the original.
+    Action(String, String),
+    /// Newsletter furniture ("View in browser", a row of links): one small,
+    /// quiet line.
+    Quiet(Vec<Run>),
+}
+
+/// The body as it is drawn: blocks with their formatting parsed, the
+/// repeated subject and boilerplate links taken out.
+pub fn letter(body: &str, subject: &str) -> Vec<Shown> {
+    let mut out = Vec::new();
+    for block in without_subject(blocks(body), subject) {
+        let shown = match block {
+            Block::Paragraph(text) => {
+                let runs = runs(&text);
+                if let Some(links) = link_row(&runs) {
+                    Shown::Quiet(links)
+                } else {
+                    match lone_link(&text) {
+                        Some(Lone::Url(label, target)) => Shown::Url(label, target),
+                        Some(Lone::Action(label, target)) if web_version(&label) => {
+                            // First thing in the mail: just drop it.
+                            if out.is_empty() {
+                                continue;
+                            }
+                            Shown::Quiet(vec![Run {
+                                text: label,
+                                link: Some(target),
+                                ..Run::default()
+                            }])
+                        }
+                        Some(Lone::Action(label, target)) => Shown::Action(label, target),
+                        None => Shown::Paragraph(runs),
+                    }
+                }
+            }
+            Block::Heading(text) => Shown::Heading(runs(&text)),
+            Block::Quote(text) => Shown::Quote(runs(&text)),
+            Block::List(numbered, items) => {
+                Shown::List(numbered, items.iter().map(|i| runs(i.trim())).collect())
+            }
+            Block::Rule => Shown::Rule,
+            Block::Signature(text) => Shown::Signature(runs(&text)),
+        };
+        out.push(shown);
+    }
+    out
+}
+
+/// "View this email in your browser" and its translations.
+fn web_version(label: &str) -> bool {
+    const PHRASES: [&str; 12] = [
+        "in your browser",
+        "view in browser",
+        "view online",
+        "view this email",
+        "web version",
+        "im browser",
+        "webversion",
+        "web-version",
+        "online ansehen",
+        "online anzeigen",
+        "online lesen",
+        "dans votre navigateur",
+    ];
+    let lower = label.to_lowercase();
+    PHRASES.iter().any(|p| lower.contains(p))
+}
+
+/// A paragraph that is only links separated by `|`, `·` or `•`: a nav row.
+/// Returns the links joined by quiet dots.
+fn link_row(runs: &[Run]) -> Option<Vec<Run>> {
+    let links = runs.iter().filter(|r| r.link.is_some()).count();
+    let separated = runs
+        .iter()
+        .filter(|r| r.link.is_none())
+        .any(|r| r.text.contains(['|', '\u{b7}', '\u{2022}']));
+    let only_links = runs.iter().all(|r| {
+        r.link.is_some()
+            || r.text
+                .chars()
+                .all(|c| c.is_whitespace() || matches!(c, '|' | '\u{b7}' | '\u{2022}'))
+    });
+    if links < 2 || !separated || !only_links {
+        return None;
+    }
+    let mut out = Vec::new();
+    for run in runs.iter().filter(|r| r.link.is_some()) {
+        if !out.is_empty() {
+            out.push(Run {
+                text: "  \u{b7}  ".into(),
+                ..Run::default()
+            });
+        }
+        out.push(Run {
+            text: run.text.trim().to_owned(),
+            link: run.link.clone(),
+            ..Run::default()
+        });
+    }
+    Some(out)
 }
 
 fn block(lines: &[&str]) -> Vec<Block> {
@@ -761,6 +943,48 @@ mod tests {
                 (" word, snake_case_name stays", false, false),
             ]
         );
+    }
+
+    fn plain(runs: &[Run]) -> String {
+        runs.iter().map(|r| r.text.as_str()).collect()
+    }
+
+    #[test]
+    fn newsletter_furniture_is_quiet() {
+        let body = "[View this email in your browser](https://x.ch/1)\n\nHallo\n\n[Bücher](https://x.ch/b)  |  [eBooks](https://x.ch/e) |\n\nIm Browser ansehen [https://x.ch/2]";
+        let shown = letter(body, "");
+        assert_eq!(shown.len(), 3, "{shown:?}");
+        assert_eq!(shown[0], Shown::Paragraph(runs("Hallo")));
+        let Shown::Quiet(row) = &shown[1] else {
+            panic!("{:?}", shown[1])
+        };
+        assert_eq!(plain(row), "Bücher  \u{b7}  eBooks");
+        assert!(matches!(&shown[2], Shown::Quiet(r) if plain(r) == "Im Browser ansehen"));
+    }
+
+    #[test]
+    fn lists_join_across_blank_lines() {
+        assert_eq!(
+            blocks("- one\n\n- two\n- three"),
+            [Block::List(
+                false,
+                vec!["one".into(), "two".into(), "three".into()]
+            )]
+        );
+    }
+
+    #[test]
+    fn names_under_a_sign_off_are_not_headings() {
+        let long = "Die Weihnachtszeit steht vor der Tür und mit ihr wächst die Vorfreude auf gemütliche Stunden.";
+        let body = format!(
+            "Hallo\n\nViel Freude beim Verschenken wünscht Ihnen\n\nIhr Buchladen Brunner Team\n\n[Geschenkideen finden](https://x.ch/{})\n\n{long}\n\nHerzlich\n\n**Nina Brunner**\n\n{long}",
+            "a".repeat(90)
+        );
+        let headings: Vec<_> = blocks(&body)
+            .into_iter()
+            .filter(|b| matches!(b, Block::Heading(_)))
+            .collect();
+        assert!(headings.is_empty(), "{headings:?}");
     }
 
     fn styled(text: &str) -> Vec<(String, bool, bool, bool)> {
