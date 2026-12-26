@@ -48,10 +48,13 @@ pub async fn apply(account: &Account, actions: &[Action]) -> Result<(), ActionEr
     if actions.is_empty() {
         return Ok(());
     }
-    let mut session = imap::connect(account).await?;
-    let result = apply_in(&mut session, account, actions).await;
-    session.logout().await.ok();
-    result
+    imap::within(imap::ACTION_TIMEOUT, "sending changes", async {
+        let mut session = imap::connect(account).await?;
+        let result = apply_in(&mut session, account, actions).await;
+        imap::logout(session).await;
+        result
+    })
+    .await
 }
 
 async fn apply_in(

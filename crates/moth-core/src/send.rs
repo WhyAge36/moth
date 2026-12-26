@@ -30,6 +30,8 @@ pub enum SendError {
     Config(#[from] ConfigError),
     #[error("sending failed: {0}")]
     Smtp(#[from] lettre::transport::smtp::Error),
+    #[error("sending timed out after {0} s; the mail may or may not have gone out")]
+    Timeout(u64),
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -264,12 +266,24 @@ pub async fn send(account: &Account, draft: &Draft) -> Result<Sent, SendError> {
     };
     let transport = builder
         .port(server.port)
+        .timeout(Some(imap::CONNECT_TIMEOUT))
         .credentials(Credentials::new(
             account.login().to_owned(),
-            account.password()?,
+            account.password().await?,
         ))
         .build();
-    transport.send(message.clone()).await?;
+    let limit = imap::SEND_TIMEOUT;
+    match tokio::time::timeout(limit, transport.send(message.clone())).await {
+        Ok(Ok(_)) => {}
+        Ok(Err(e)) => {
+            if e.is_permanent() {
+                // Perhaps a rejected login: read the password again next time.
+                account.forget_password();
+            }
+            return Err(e.into());
+        }
+        Err(_) => return Err(SendError::Timeout(limit.as_secs())),
+    }
 
     let copy_error = save_copy(account, &message.formatted())
         .await
@@ -279,16 +293,19 @@ pub async fn send(account: &Account, draft: &Draft) -> Result<Sent, SendError> {
 }
 
 async fn save_copy(account: &Account, raw: &[u8]) -> Result<(), ImapError> {
-    let mut session = imap::connect(account).await?;
-    let sent = resolve_folders(&mut session, account)
-        .await
-        .ok()
-        .and_then(|folders| folders.into_iter().find(|(role, _)| *role == Folder::Sent))
-        .map(|(_, name)| name)
-        .unwrap_or_else(|| account.folders.sent.clone());
-    let result = session.append(&sent, Some("(\\Seen)"), None, raw).await;
-    session.logout().await.ok();
-    result.map_err(ImapError::Imap)
+    imap::within(imap::DRAFT_TIMEOUT, "saving to Sent", async {
+        let mut session = imap::connect(account).await?;
+        let sent = resolve_folders(&mut session, account)
+            .await
+            .ok()
+            .and_then(|folders| folders.into_iter().find(|(role, _)| *role == Folder::Sent))
+            .map(|(_, name)| name)
+            .unwrap_or_else(|| account.folders.sent.clone());
+        let result = session.append(&sent, Some("(\\Seen)"), None, raw).await;
+        imap::logout(session).await;
+        result.map_err(ImapError::Imap)
+    })
+    .await
 }
 
 /// Downloads the whole of a stored message (sync keeps only the first part)
@@ -297,19 +314,27 @@ pub async fn fetch_attachments(
     account: &Account,
     target: &ServerRef,
 ) -> Result<Vec<Attachment>, ImapError> {
-    let mut session = imap::connect(account).await?;
+    imap::within(imap::FETCH_TIMEOUT, "downloading", async {
+        let mut session = imap::connect(account).await?;
+        let result = fetch_whole(&mut session, target).await;
+        imap::logout(session).await;
+        Ok(result?.as_deref().map(attachments_of).unwrap_or_default())
+    })
+    .await
+}
+
+/// The whole raw message, or `None` if it is gone.
+async fn fetch_whole(
+    session: &mut imap::ImapSession,
+    target: &ServerRef,
+) -> Result<Option<Vec<u8>>, ImapError> {
     session.examine(&target.folder).await?;
     let fetches: Vec<_> = session
         .uid_fetch(target.uid.to_string(), "(UID BODY.PEEK[])")
         .await?
         .try_collect()
         .await?;
-    session.logout().await.ok();
-
-    let Some(raw) = fetches.iter().find_map(|f| f.body()) else {
-        return Ok(Vec::new());
-    };
-    Ok(attachments_of(raw))
+    Ok(fetches.iter().find_map(|f| f.body()).map(<[u8]>::to_vec))
 }
 
 /// The attachments of a raw message, decoded.

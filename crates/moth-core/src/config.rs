@@ -7,10 +7,27 @@
 //! Location: `$MOTH_CONFIG`, else `$XDG_CONFIG_HOME/moth/config.toml`, else
 //! `~/.config/moth/config.toml` (the same on Linux and macOS).
 
+use std::collections::HashMap;
 use std::path::{Path, PathBuf};
-use std::process::Command;
+use std::sync::{Arc, Mutex, MutexGuard, OnceLock};
+use std::time::Duration;
 
 use serde::Deserialize;
+use tokio::process::Command;
+use tokio::sync::Mutex as AsyncMutex;
+
+/// How long a password command may take. It may wait for the user to
+/// unlock a keychain or a GPG agent, so this is generous.
+pub const PASSWORD_TIMEOUT: Duration = Duration::from_secs(120);
+
+/// Passwords already read this session, by account name and command.
+fn passwords() -> MutexGuard<'static, HashMap<(String, String), String>> {
+    static PASSWORDS: OnceLock<Mutex<HashMap<(String, String), String>>> = OnceLock::new();
+    PASSWORDS
+        .get_or_init(Default::default)
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+}
 
 #[derive(Debug, thiserror::Error)]
 pub enum ConfigError {
@@ -183,16 +200,63 @@ impl Account {
         self.user_name.as_deref().unwrap_or(&self.address)
     }
 
-    /// Runs `password_command` and returns its first line of output.
-    pub fn password(&self) -> Result<String, ConfigError> {
+    /// The password: the first line `password_command` prints. The command
+    /// runs once per session (it may ask to unlock a keychain); after that
+    /// the password is kept in memory only, never written anywhere. A
+    /// command that does not finish within [`PASSWORD_TIMEOUT`] fails.
+    pub async fn password(&self) -> Result<String, ConfigError> {
+        self.password_within(PASSWORD_TIMEOUT).await
+    }
+
+    async fn password_within(&self, limit: Duration) -> Result<String, ConfigError> {
+        let key = self.password_key();
+        if let Some(password) = passwords().get(&key) {
+            return Ok(password.clone());
+        }
+        // Connections starting together (sync and push) run the command
+        // once, not once each: it may ask the user to unlock something.
+        let lock = {
+            type Locks = HashMap<(String, String), Arc<AsyncMutex<()>>>;
+            static RUNNING: OnceLock<Mutex<Locks>> = OnceLock::new();
+            let mut running = RUNNING
+                .get_or_init(Default::default)
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            running.entry(key.clone()).or_default().clone()
+        };
+        let _running = lock.lock().await;
+        if let Some(password) = passwords().get(&key) {
+            return Ok(password.clone());
+        }
+        let password = self.run_password_command(limit).await?;
+        passwords().insert(key, password.clone());
+        Ok(password)
+    }
+
+    /// Drops the remembered password, so the next connection runs the
+    /// command again (after the server rejected it, say).
+    pub fn forget_password(&self) {
+        passwords().remove(&self.password_key());
+    }
+
+    fn password_key(&self) -> (String, String) {
+        (self.name.clone(), self.password_command.clone())
+    }
+
+    async fn run_password_command(&self, limit: Duration) -> Result<String, ConfigError> {
         let fail = |reason: String| ConfigError::PasswordCommand {
             account: self.name.clone(),
             reason,
         };
-        let output = Command::new("sh")
+        let child = Command::new("sh")
             .arg("-c")
             .arg(&self.password_command)
-            .output()
+            .stdin(std::process::Stdio::null())
+            .kill_on_drop(true)
+            .output();
+        let output = tokio::time::timeout(limit, child)
+            .await
+            .map_err(|_| fail(format!("did not finish within {} s", limit.as_secs())))?
             .map_err(|e| fail(e.to_string()))?;
         if !output.status.success() {
             return Err(fail(format!(
@@ -298,8 +362,8 @@ mod tests {
         ));
     }
 
-    #[test]
-    fn parses_example() {
+    #[tokio::test]
+    async fn parses_example() {
         let config = Config::parse(EXAMPLE).ok().unwrap();
         assert_eq!(config.settings.recent_days, 30);
         assert_eq!(config.accounts.len(), 2);
@@ -309,13 +373,13 @@ mod tests {
         assert_eq!(icloud.imap.security, Security::Tls);
         assert_eq!(icloud.smtp.security, Security::Starttls);
         assert_eq!(icloud.folders.trash, "Deleted Messages");
-        assert_eq!(icloud.password().unwrap(), "secret");
+        assert_eq!(icloud.password().await.unwrap(), "secret");
 
         let cyon = &config.accounts[1];
         assert_eq!(cyon.login(), "login@example.ch");
         assert_eq!(cyon.folders.trash, "Trash");
         assert_eq!(cyon.folders.inbox, "INBOX");
-        assert_eq!(cyon.password().unwrap(), "pw");
+        assert_eq!(cyon.password().await.unwrap(), "pw");
     }
 
     #[test]
@@ -345,10 +409,33 @@ mod tests {
         ));
     }
 
-    #[test]
-    fn failing_password_command_is_reported() {
+    #[tokio::test]
+    async fn failing_password_command_is_reported() {
         let mut config = Config::parse(EXAMPLE).ok().unwrap();
         config.accounts[0].password_command = "exit 3".into();
-        assert!(config.accounts[0].password().is_err());
+        assert!(config.accounts[0].password().await.is_err());
+    }
+
+    #[tokio::test]
+    async fn password_is_read_once_per_session() {
+        let mut account = Config::parse(EXAMPLE).ok().unwrap().accounts.remove(0);
+        account.name = "cache-test".into();
+        // Prints the shell's process id: different on every run.
+        account.password_command = "echo $$".into();
+        let first = account.password().await.unwrap();
+        assert_eq!(account.password().await.unwrap(), first);
+        account.forget_password();
+        assert_ne!(account.password().await.unwrap(), first);
+    }
+
+    #[tokio::test]
+    async fn hanging_password_command_times_out() {
+        let mut account = Config::parse(EXAMPLE).ok().unwrap().accounts.remove(0);
+        account.name = "timeout-test".into();
+        account.password_command = "sleep 30; echo late".into();
+        let started = std::time::Instant::now();
+        let result = account.password_within(Duration::from_millis(200)).await;
+        assert!(matches!(result, Err(ConfigError::PasswordCommand { .. })));
+        assert!(started.elapsed() < Duration::from_secs(5));
     }
 }
