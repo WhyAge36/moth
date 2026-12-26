@@ -180,6 +180,60 @@ fn is_zero(value: &str) -> bool {
     number.parse::<f32>().is_ok_and(|n| n == 0.0)
 }
 
+/// The host of a link label that looks like a web address ("paypal.com",
+/// "https://www.paypal.com/login"), lowercased.
+fn label_host(label: &str) -> Option<String> {
+    let label = label.trim().to_ascii_lowercase();
+    if label.contains(char::is_whitespace) || label.contains('@') {
+        return None;
+    }
+    let rest = label
+        .strip_prefix("https://")
+        .or_else(|| label.strip_prefix("http://"))
+        .unwrap_or(&label);
+    let host = rest
+        .split(['/', '?', '#', ':'])
+        .next()?
+        .trim_end_matches('.');
+    let parts: Vec<&str> = host.split('.').collect();
+    let tld = parts.last()?;
+    let valid = parts.len() >= 2
+        && parts
+            .iter()
+            .all(|p| !p.is_empty() && p.chars().all(|c| c.is_alphanumeric() || c == '-'))
+        && tld.chars().count() >= 2
+        && tld.chars().all(char::is_alphabetic)
+        // A file name such as "report.pdf" is not a site. (Extensions that
+        // are also real top-level domains, like .zip, still count.)
+        && !matches!(
+            *tld,
+            "pdf" | "doc" | "docx" | "xls" | "xlsx" | "ppt" | "pptx" | "odt" | "jpg" | "jpeg"
+                | "png" | "gif" | "txt" | "csv" | "htm" | "html" | "ics" | "vcf"
+        );
+    valid.then(|| host.to_owned())
+}
+
+/// The host of an http(s) link, lowercased.
+fn href_host(href: &str) -> Option<String> {
+    let (scheme, rest) = href.split_once("://")?;
+    if !scheme.eq_ignore_ascii_case("http") && !scheme.eq_ignore_ascii_case("https") {
+        return None;
+    }
+    let authority = rest.split(['/', '?', '#', '\\']).next()?;
+    let host = authority.rsplit('@').next()?;
+    let host = host.split(':').next()?.trim_end_matches('.');
+    (!host.is_empty()).then(|| host.to_ascii_lowercase())
+}
+
+/// Whether a label naming `shown` honestly describes a link to `real`: the
+/// same host, `www.` aside, or a subdomain of it (tracking hosts such as
+/// `click.example.com` for a label `example.com`).
+fn same_site(shown: &str, real: &str) -> bool {
+    let shown = shown.strip_prefix("www.").unwrap_or(shown);
+    let real = real.strip_prefix("www.").unwrap_or(real);
+    real == shown || real.ends_with(&format!(".{shown}"))
+}
+
 /// Builds the Markdown. Text goes into the innermost buffer; links and
 /// quotes get a buffer of their own so they can be wrapped when they close.
 #[derive(Default)]
@@ -380,6 +434,12 @@ impl Writer {
                 if plain || !(href.starts_with("http") || href.starts_with("mailto:")) {
                     self.text(&label);
                 } else {
+                    // A label naming another site than the one the link goes
+                    // to shows where it really goes.
+                    let label = match (label_host(&label), href_host(href)) {
+                        (Some(shown), Some(real)) if !same_site(&shown, &real) => real,
+                        _ => label,
+                    };
                     let buf = self.buf();
                     if !buf.is_empty() && !buf.ends_with([' ', '\n', '(']) {
                         buf.push(' ');
@@ -492,6 +552,36 @@ mod tests {
             <div hidden><p>b</p></div><div aria-hidden="true"><p>c</p></div>
             <div style="visibility:hidden"><p>d</p></div><p>e</p>"#;
         assert_eq!(to_markdown(html), "e");
+    }
+
+    #[test]
+    fn disguised_link_labels_show_the_real_host() {
+        let md = |html: &str| to_markdown(html);
+        assert_eq!(
+            md(r#"<a href="https://evil.example/x">paypal.com/login</a>"#),
+            "[evil.example](https://evil.example/x)"
+        );
+        assert_eq!(
+            md(r#"<a href="http://user@Evil.Example:8080/">https://www.PayPal.com</a>"#),
+            "[evil.example](http://user@Evil.Example:8080/)"
+        );
+        // Honest labels stay.
+        assert_eq!(
+            md(r#"<a href="https://www.paypal.com/login">paypal.com</a>"#),
+            "[paypal.com](https://www.paypal.com/login)"
+        );
+        assert_eq!(
+            md(r#"<a href="https://click.example.com/t/1">example.com/offer</a>"#),
+            "[example.com/offer](https://click.example.com/t/1)"
+        );
+        assert_eq!(
+            md(r#"<a href="https://drive.example/f">report.pdf</a>"#),
+            "[report.pdf](https://drive.example/f)"
+        );
+        assert_eq!(
+            md(r#"<a href="https://x.ch/r">Read more</a>"#),
+            "[Read more](https://x.ch/r)"
+        );
     }
 
     #[test]
