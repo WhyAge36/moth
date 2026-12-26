@@ -1831,10 +1831,11 @@ impl Moth {
 
     fn profile_button(&self, i: usize) -> Element<'_, Msg> {
         let active = i == self.profile;
+        // The initials are read; only the rings around them are faint.
         let color = if active {
             style::accent()
         } else {
-            style::faint()
+            style::muted()
         };
         let label: Element<'_, Msg> = match i {
             0 => Icon::All.view(16.0, color).into(),

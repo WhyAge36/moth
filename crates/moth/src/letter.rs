@@ -749,6 +749,18 @@ fn emphasis(atoms: &[Atom]) -> Vec<Run> {
                     hidden[i..i + 2].fill(true);
                 }
             }
+            // A lone `*` opening or closing a line is italics whose other
+            // half got lost; inside a line it may mean something
+            // (a footnote, `Leser*innen`) and stays.
+            None if mark == '*' => {
+                let line_start = i == 0 || items[i - 1].is('\n');
+                let line_end = items.get(i + 1).is_none_or(|it| it.is('\n'));
+                let starts = line_start && items.get(i + 1).is_some_and(|it| it.is_word());
+                let ends = line_end && i > 0 && items[i - 1].is_word();
+                if starts || ends {
+                    hidden[i] = true;
+                }
+            }
             None => {}
         }
         i += len;
@@ -1023,6 +1035,12 @@ mod tests {
             .map(|r| r.text.as_str())
             .collect();
         assert_eq!(text, "Wann: 13 Uhr");
+        // Italics that lost their end at a line's start.
+        assert_eq!(
+            plain(&runs("**Musikverein Seeland**\n*Seestr. 5\n2500 Biel")),
+            "Musikverein Seeland\nSeestr. 5\n2500 Biel"
+        );
+        assert_eq!(plain(&runs("Preis 5.- *")), "Preis 5.- *");
         // Markers inside words stay: they are not formatting.
         let text: String = runs("Leser*innen und snake_case")
             .iter()
