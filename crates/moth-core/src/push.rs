@@ -7,6 +7,7 @@ use async_imap::extensions::idle::IdleResponse;
 
 use crate::config::Account;
 use crate::imap::{self, ImapSession};
+use crate::sync::inbox_name;
 
 /// Why [`Watcher::next`] returned.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -81,36 +82,71 @@ impl Watcher {
                 let mut session = imap::connect(&self.account)
                     .await
                     .map_err(|e| e.to_string())?;
-                let caps = session.capabilities().await.map_err(|e| e.to_string())?;
-                if !caps.has_str("IDLE") {
+                let setup = async {
+                    let caps = session.capabilities().await?;
+                    if caps.has_str("IDLE") {
+                        // The same inbox sync uses.
+                        session.examine(inbox_name(&self.account)).await?;
+                    }
+                    Ok::<_, async_imap::error::Error>(caps.has_str("IDLE"))
+                };
+                let idle = tokio::time::timeout(STEP_TIMEOUT, setup)
+                    .await
+                    .map_err(|_| "no answer from the server".to_owned())?
+                    .map_err(|e| e.to_string())?;
+                if !idle {
                     eprintln!("moth: {}: no IDLE, polling instead", self.account.name);
                     self.polling = true;
-                    session.logout().await.ok();
+                    imap::logout(session).await;
                     return Ok(Wake::Timeout);
                 }
-                session
-                    .examine(&self.account.folders.inbox)
-                    .await
-                    .map_err(|e| e.to_string())?;
                 session
             }
         };
 
         let mut idle = session.idle();
-        idle.init().await.map_err(|e| e.to_string())?;
+        let step = |what: &'static str| move |_| format!("no answer from the server ({what})");
+        tokio::time::timeout(STEP_TIMEOUT, idle.init())
+            .await
+            .map_err(step("IDLE"))?
+            .map_err(|e| e.to_string())?;
         let response = {
             // Dropping `_stop` would end the wait at once, so it lives until
-            // the wait is over.
+            // the wait is over. The server should answer within the timeout;
+            // if it went silent, give up a little later.
             let (wait, _stop) = idle.wait_with_timeout(timeout);
-            wait.await.map_err(|e| e.to_string())?
+            tokio::time::timeout(timeout + STEP_TIMEOUT, wait)
+                .await
+                .map_err(step("IDLE"))?
+                .map_err(|e| e.to_string())?
         };
-        self.session = Some(idle.done().await.map_err(|e| e.to_string())?);
+        let session = tokio::time::timeout(STEP_TIMEOUT, idle.done())
+            .await
+            .map_err(step("DONE"))?
+            .map_err(|e| e.to_string())?;
+        self.session = Some(session);
         Ok(match response {
             IdleResponse::NewData(_) => Wake::Changed,
             IdleResponse::Timeout | IdleResponse::ManualInterrupt => Wake::Timeout,
         })
     }
 }
+
+/// When the watcher stops (the account was removed, Moth quits), its
+/// connection is logged out rather than just dropped.
+impl Drop for Watcher {
+    fn drop(&mut self) {
+        let Some(session) = self.session.take() else {
+            return;
+        };
+        if let Ok(runtime) = tokio::runtime::Handle::try_current() {
+            runtime.spawn(imap::logout(session));
+        }
+    }
+}
+
+/// How long one step of the IDLE exchange may take.
+const STEP_TIMEOUT: Duration = Duration::from_secs(30);
 
 fn backoff(failures: u32) -> Duration {
     Duration::from_secs((5u64 << failures.saturating_sub(1).min(6)).min(300))
