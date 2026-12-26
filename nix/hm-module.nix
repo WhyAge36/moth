@@ -85,6 +85,43 @@ in
         default = { };
         description = "Written to the [settings] table of Moth's config.";
       };
+
+      theme = lib.mkOption {
+        type = lib.types.submodule {
+          options =
+            lib.genAttrs
+              [
+                "background"
+                "surface"
+                "text"
+                "muted"
+                "faint"
+                "accent"
+                "error"
+              ]
+              (
+                name:
+                lib.mkOption {
+                  type = lib.types.nullOr (lib.types.strMatching "#?[0-9a-fA-F]{6}");
+                  default = null;
+                  example = "#3ec6ff";
+                  description = "The ${name} colour, as #rrggbb. Unset keeps Moth's own.";
+                }
+              );
+        };
+        default = { };
+        example = lib.literalExpression ''
+          {
+            background = "#181a1f";
+            surface = "#1f2329";
+            accent = "#78baff";
+          }
+        '';
+        description = ''
+          Moth's colours. Hover and selection shades are mixed from surface
+          and text, so a few base colours are enough.
+        '';
+      };
     };
 
     accounts.email.accounts = lib.mkOption {
@@ -101,6 +138,7 @@ in
 
     xdg.configFile."moth/config.toml".source = toml.generate "moth-config.toml" {
       inherit (cfg) settings;
+      theme = lib.filterAttrs (_: v: v != null) cfg.theme;
       account = lib.mapAttrsToList toAccount enabledAccounts;
     };
   };
