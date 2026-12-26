@@ -42,23 +42,62 @@ pub struct FolderReport {
     pub fetched: usize,
     pub removed: usize,
     pub total: usize,
+    /// Why the folder was skipped (it does not exist on the server, say).
+    /// The other folders are still synced.
+    pub skipped: Option<String>,
 }
 
+/// Syncs inbox, sent, trash and drafts. A folder the server refuses to open
+/// is skipped and reported; the whole sync gives up after
+/// [`imap::SYNC_TIMEOUT`].
 pub async fn sync_account(
     account: &Account,
     store: &mut Store,
     recent_days: u32,
 ) -> Result<Vec<FolderReport>, SyncError> {
-    let mut session = imap::connect(account).await?;
-    let folders = resolve_folders(&mut session, account).await?;
+    imap::within(imap::SYNC_TIMEOUT, "sync", async {
+        let mut session = imap::connect(account).await?;
+        let result = sync_folders(&mut session, store, account, recent_days).await;
+        imap::logout(session).await;
+        result
+    })
+    .await
+}
+
+async fn sync_folders(
+    session: &mut ImapSession,
+    store: &mut Store,
+    account: &Account,
+    recent_days: u32,
+) -> Result<Vec<FolderReport>, SyncError> {
+    let folders = resolve_folders(session, account).await?;
     let since = since_date(recent_days);
 
     let mut reports = Vec::new();
     for (role, name) in folders {
-        reports.push(sync_folder(&mut session, store, account, role, &name, &since).await?);
+        let report = match session.examine(&name).await {
+            Ok(mailbox) => {
+                sync_folder(session, store, account, role, &name, mailbox, &since).await?
+            }
+            // NO: the server is fine, but this folder cannot be opened
+            // (it does not exist, usually). Anything else is a real error.
+            Err(async_imap::error::Error::No(reason)) => FolderReport {
+                folder: Some(role),
+                server_name: name.clone(),
+                skipped: Some(format!("folder \"{name}\" could not be opened: {reason}")),
+                ..FolderReport::default()
+            },
+            Err(e) => return Err(e.into()),
+        };
+        reports.push(report);
     }
-    session.logout().await.ok();
     Ok(reports)
+}
+
+/// The inbox to sync and watch: the configured name, else `INBOX`.
+pub fn inbox_name(account: &Account) -> &str {
+    let name = account.folders.inbox.trim();
+    if name.is_empty() { "INBOX" } else { name }
 }
 
 /// Server folder names for inbox, sent and trash. Special-use attributes from
@@ -80,7 +119,7 @@ pub(crate) async fn resolve_folders(
             .unwrap_or_else(|| fallback.to_owned())
     };
     Ok(vec![
-        (Folder::Inbox, "INBOX".to_owned()),
+        (Folder::Inbox, inbox_name(account).to_owned()),
         (
             Folder::Sent,
             find(NameAttribute::Sent, &account.folders.sent),
@@ -102,9 +141,9 @@ async fn sync_folder(
     account: &Account,
     role: Folder,
     name: &str,
+    mailbox: async_imap::types::Mailbox,
     since: &str,
 ) -> Result<FolderReport, SyncError> {
-    let mailbox = session.examine(name).await?;
     let folder_id = store.folder(&account.name, role, name, mailbox.uid_validity)?;
 
     let remote: HashSet<u32> = if mailbox.exists == 0 {
@@ -154,6 +193,7 @@ async fn sync_folder(
         fetched: new.len(),
         removed: gone.len(),
         total: remote.len(),
+        skipped: None,
     })
 }
 
@@ -287,6 +327,30 @@ mod tests {
         assert!(parts[0].parse::<u8>().is_ok());
         assert_eq!(parts[1].len(), 3);
         assert_eq!(parts[2].len(), 4);
+    }
+
+    #[test]
+    fn inbox_is_the_configured_one_else_inbox() {
+        let server = crate::config::Server {
+            host: "h".into(),
+            port: 993,
+            security: crate::config::Security::Tls,
+        };
+        let mut account = Account {
+            name: "a".into(),
+            address: "a@b.c".into(),
+            real_name: None,
+            user_name: None,
+            password_command: "true".into(),
+            imap: server.clone(),
+            smtp: server,
+            folders: crate::config::Folders::default(),
+        };
+        assert_eq!(inbox_name(&account), "INBOX");
+        account.folders.inbox = "Posteingang".into();
+        assert_eq!(inbox_name(&account), "Posteingang");
+        account.folders.inbox = " ".into();
+        assert_eq!(inbox_name(&account), "INBOX");
     }
 
     #[test]
