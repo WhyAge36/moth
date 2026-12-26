@@ -450,11 +450,11 @@ impl Moth {
         self.toast = Some((toast, Instant::now()));
     }
 
-    /// The toast, fading in and out, floating at the bottom of the window.
+    /// The toast, fading in and out, floating at the bottom of the reader.
     fn toast_view(&self) -> Option<Element<'_, Msg>> {
         let (toast, since) = self.toast.as_ref()?;
         let t = self.clock().saturating_duration_since(*since).as_secs_f32();
-        let total = TOAST_TIME.as_secs_f32();
+        let total = toast.duration().as_secs_f32();
         // Ease in over 0.18 s, hold, ease out over the last 0.45 s.
         let alpha = (t / 0.18).min(1.0).min(((total - t) / 0.45).max(0.0));
         let alpha = alpha * alpha * (3.0 - 2.0 * alpha);
@@ -471,7 +471,15 @@ impl Moth {
         .spacing(10)
         .align_y(Alignment::Center);
         if let Some(hint) = toast.hint {
-            pill = pill.push(text(hint).size(12).color(fade(style::muted())));
+            // "z to undo": the key in the text colour, the rest quiet.
+            let (key, rest) = hint.split_once(' ').unwrap_or((hint, ""));
+            let hint: Vec<text::Span<'_, ()>> = vec![
+                span(key)
+                    .font(style::text(Weight::Semibold))
+                    .color(fade(style::text_color())),
+                span(format!(" {rest}")).color(fade(style::muted())),
+            ];
+            pill = pill.push(rich_text(hint).size(12));
         }
         let pill = container(pill)
             .padding([9, 16])
@@ -998,7 +1006,7 @@ impl Moth {
                 if self
                     .toast
                     .as_ref()
-                    .is_some_and(|(_, since)| at.duration_since(*since) >= TOAST_TIME)
+                    .is_some_and(|(toast, since)| at.duration_since(*since) >= toast.duration())
                 {
                     self.toast = None;
                 }
@@ -1546,16 +1554,18 @@ impl Moth {
             container(self.toolbar()).padding([0.0, SHADOW_ROOM - 4.0]),
             self.reader()
         ];
+        // The toast floats over the reader, centred on the letter.
+        let reader: Element<'_, Msg> = match self.toast_view() {
+            Some(toast) => iced::widget::stack![reader, toast].into(),
+            None => reader.into(),
+        };
         // The reader's shadow margin is the gap to the sidebar.
-        let window = container(row![self.sidebar(), reader])
+        container(row![self.sidebar(), reader])
             .padding([6, 10])
             .width(Length::Fill)
             .height(Length::Fill)
-            .style(style::window);
-        match self.toast_view() {
-            Some(toast) => iced::widget::stack![window, toast].into(),
-            None => window.into(),
-        }
+            .style(style::window)
+            .into()
     }
 
     fn sidebar(&self) -> Element<'_, Msg> {
@@ -2056,8 +2066,10 @@ const SYNC_SHOW_AFTER: Duration = Duration::from_millis(600);
 /// The reader's scrollable, to jump back to the top.
 const READER_ID: &str = "reader";
 
-/// How long a toast stays, fade included.
+/// How long a toast stays, fade included; longer when it offers an action
+/// (undo), so there is time to take it.
 const TOAST_TIME: Duration = Duration::from_millis(2600);
+const TOAST_HINT_TIME: Duration = Duration::from_millis(4000);
 
 /// A confirmation such as "Moved to bin", with an optional quiet hint.
 #[derive(Debug, Clone, Copy)]
@@ -2075,6 +2087,14 @@ impl Toast {
         Self {
             text,
             hint: Some(hint),
+        }
+    }
+
+    fn duration(&self) -> Duration {
+        if self.hint.is_some() {
+            TOAST_HINT_TIME
+        } else {
+            TOAST_TIME
         }
     }
 }
