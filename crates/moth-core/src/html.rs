@@ -21,14 +21,21 @@ pub fn to_markdown(html: &str) -> String {
                         .get(key.as_bytes())
                         .map(|v| String::from_utf8_lossy(&v.value).into_owned())
                 };
+                let style = attr("style").map(|s| Style::parse(&s)).unwrap_or_default();
                 let hidden = open.last().is_some_and(|o| o.hidden)
                     || matches!(
                         name.as_str(),
                         "script" | "style" | "head" | "title" | "template"
                     )
-                    || attr("style").is_some_and(|s| hides(&s))
+                    || style.hides
                     || attr("hidden").is_some()
                     || attr("aria-hidden").is_some_and(|v| v == "true") && name != "a";
+                // A zero font size is inherited until an element sets its
+                // own: hybrid layouts zero it on a wrapper and reset it in
+                // each column.
+                let tiny = style
+                    .font_size_zero
+                    .unwrap_or_else(|| open.last().is_some_and(|o| o.tiny));
                 let void = tag.self_closing
                     || matches!(
                         name.as_str(),
@@ -90,6 +97,8 @@ pub fn to_markdown(html: &str) -> String {
                         in_list: open.iter().any(|o| o.name == "li"),
                         name,
                         hidden,
+                        quiet: style.quiet,
+                        tiny,
                     });
                 }
             }
@@ -105,7 +114,7 @@ pub fn to_markdown(html: &str) -> String {
                     }
                 }
             }
-            Token::String(text) if !open.last().is_some_and(|o| o.hidden) => {
+            Token::String(text) if !open.last().is_some_and(|o| o.hidden || o.quiet || o.tiny) => {
                 out.text(&String::from_utf8_lossy(&text.value));
             }
             _ => {}
@@ -116,33 +125,59 @@ pub fn to_markdown(html: &str) -> String {
 
 struct Open {
     name: String,
+    /// Not shown, and neither is anything inside.
     hidden: bool,
+    /// Its own text is not shown (max-height or opacity 0), but elements
+    /// inside may be.
+    quiet: bool,
+    /// Font size 0 here, set on this element or inherited.
+    tiny: bool,
     href: Option<String>,
     /// Inside a list item: headings there are bold text.
     in_list: bool,
 }
 
-/// Inline styles that keep an element from being seen.
-fn hides(style: &str) -> bool {
-    let style: String = style
-        .to_ascii_lowercase()
-        .chars()
-        .filter(|c| !c.is_whitespace())
-        .collect();
-    [
-        "display:none",
-        "visibility:hidden",
-        "mso-hide:all",
-        "max-height:0",
-        "font-size:0",
-        "opacity:0",
-    ]
-    .iter()
-    .any(|rule| {
-        style.split(';').any(|decl| {
-            decl.trim_end_matches("!important") == *rule || decl.starts_with(&format!("{rule}px"))
-        })
-    })
+/// What an inline style does to visibility.
+#[derive(Debug, Default, PartialEq, Eq)]
+struct Style {
+    /// The element and everything in it is hidden.
+    hides: bool,
+    /// Only the element's own text is hidden: max-height or opacity 0.
+    quiet: bool,
+    /// `Some(true)` for font-size 0, `Some(false)` for any other font size.
+    font_size_zero: Option<bool>,
+}
+
+impl Style {
+    fn parse(style: &str) -> Self {
+        let style: String = style
+            .to_ascii_lowercase()
+            .chars()
+            .filter(|c| !c.is_whitespace())
+            .collect();
+        let mut parsed = Self::default();
+        for decl in style.split(';') {
+            let decl = decl.trim_end_matches("!important");
+            let Some((property, value)) = decl.split_once(':') else {
+                continue;
+            };
+            match (property, value) {
+                ("display", "none") | ("visibility", "hidden") | ("mso-hide", "all") => {
+                    parsed.hides = true
+                }
+                ("max-height", v) | ("opacity", v) if is_zero(v) => parsed.quiet = true,
+                ("font-size", v) => parsed.font_size_zero = Some(is_zero(v)),
+                _ => {}
+            }
+        }
+        parsed
+    }
+}
+
+/// `0`, `0px`, `0.0em`, `0%` and the like.
+fn is_zero(value: &str) -> bool {
+    let number = value.trim_end_matches(|c: char| c.is_ascii_alphabetic() || c == '%');
+    number.parse::<f32>().is_ok_and(|n| n == 0.0)
 }
 
 /// Builds the Markdown. Text goes into the innermost buffer; links and
@@ -426,6 +461,37 @@ mod tests {
             to_markdown(html),
             "In diesem Newsletter:\n\n- **Wahlplattformen**\n- **Bildungstag**"
         );
+    }
+
+    #[test]
+    fn hybrid_columns_survive_a_zero_font_size_wrapper() {
+        let html = r#"<div style="font-size:0; max-height:0px">&nbsp;
+            <div style="display:inline-block; font-size:14px">Left column</div>
+            <div style="display:inline-block;font-size: 16px !important">Right column</div>
+            </div>"#;
+        assert_eq!(to_markdown(html), "Left column\n\nRight column");
+    }
+
+    #[test]
+    fn zero_font_size_is_inherited_until_reset() {
+        let html = r#"<p style="font-size:0">gap <b>still tiny</b>
+            <span style="font-size:12px">shown</span></p>"#;
+        assert_eq!(to_markdown(html), "shown");
+    }
+
+    #[test]
+    fn max_height_and_opacity_hide_only_own_text() {
+        let html = r#"<div style="max-height:0;overflow:hidden">Preview</div>
+            <div style="opacity:0">x<p>Inner</p></div>"#;
+        assert_eq!(to_markdown(html), "Inner");
+    }
+
+    #[test]
+    fn display_none_and_hidden_hide_everything_inside() {
+        let html = r#"<div style="display: none"><p style="font-size:14px">a</p></div>
+            <div hidden><p>b</p></div><div aria-hidden="true"><p>c</p></div>
+            <div style="visibility:hidden"><p>d</p></div><p>e</p>"#;
+        assert_eq!(to_markdown(html), "e");
     }
 
     #[test]
