@@ -9,9 +9,11 @@ use rusqlite::{Connection, OptionalExtension, params};
 use crate::model::{Address, Folder, Message, MessageId};
 
 /// Version 2 added To, Cc, Reply-To and attachment names; version 3 keeps
-/// HTML bodies as Markdown. The store is a cache of the server, so older
-/// versions are simply rebuilt.
-const SCHEMA_VERSION: i64 = 3;
+/// HTML bodies as Markdown; version 4 never reuses message ids
+/// (AUTOINCREMENT), so an id the UI still holds can never name another
+/// mail. The store is a cache of the server, so older versions are simply
+/// rebuilt.
+const SCHEMA_VERSION: i64 = 4;
 
 const SCHEMA: &str = "
 CREATE TABLE folders (
@@ -23,7 +25,7 @@ CREATE TABLE folders (
     UNIQUE (account, role)
 );
 CREATE TABLE messages (
-    id         INTEGER PRIMARY KEY,
+    id         INTEGER PRIMARY KEY AUTOINCREMENT,
     folder_id  INTEGER NOT NULL REFERENCES folders(id) ON DELETE CASCADE,
     uid        INTEGER NOT NULL,
     message_id TEXT,
@@ -497,6 +499,45 @@ mod tests {
         assert_eq!(store.uids(inbox).unwrap().len(), 1);
         store.folder("a", Folder::Inbox, "INBOX", Some(2)).unwrap();
         assert!(store.uids(inbox).unwrap().is_empty());
+    }
+
+    #[test]
+    fn message_ids_are_never_reused() {
+        let mut store = Store::open_in_memory().unwrap();
+        let drafts = store
+            .folder("a", Folder::Drafts, "Drafts", Some(1))
+            .unwrap();
+        store.insert(drafts, &[new(1, false)]).unwrap();
+        let old = store.messages().unwrap()[0].id;
+        // The newest row goes, then another mail arrives.
+        store.forget(old).unwrap();
+        let inbox = store.folder("a", Folder::Inbox, "INBOX", Some(1)).unwrap();
+        store.insert(inbox, &[new(5, false)]).unwrap();
+        let fresh = store.messages().unwrap()[0].id;
+        assert_ne!(fresh, old);
+        assert!(store.locate(old).unwrap().is_none());
+    }
+
+    #[test]
+    fn old_schema_is_rebuilt() {
+        let path = std::env::temp_dir().join(format!("moth-schema-{}.db", std::process::id()));
+        {
+            let conn = Connection::open(&path).unwrap();
+            conn.execute_batch(SCHEMA).unwrap();
+            conn.pragma_update(None, "user_version", 3).unwrap();
+        }
+        let mut store = Store::open(&path).unwrap();
+        let version: i64 = store
+            .conn
+            .pragma_query_value(None, "user_version", |r| r.get(0))
+            .unwrap();
+        assert_eq!(version, SCHEMA_VERSION);
+        let inbox = store.folder("a", Folder::Inbox, "INBOX", Some(1)).unwrap();
+        store.insert(inbox, &[new(1, false)]).unwrap();
+        drop(store);
+        for suffix in ["", "-wal", "-shm"] {
+            std::fs::remove_file(format!("{}{suffix}", path.display())).ok();
+        }
     }
 
     #[test]
