@@ -40,7 +40,6 @@ let
     {
       inherit name;
       inherit (a) address;
-      user_name = a.userName;
       password_command = lib.concatStringsSep " " (lib.toList a.passwordCommand);
       imap = server name "imap" a.imap {
         tls = 993;
@@ -59,7 +58,9 @@ let
           ;
       };
     }
-    // lib.optionalAttrs (a.realName != null) { real_name = a.realName; };
+    # TOML has no null, so optional values are left out when unset.
+    // lib.optionalAttrs (a.realName != null) { real_name = a.realName; }
+    // lib.optionalAttrs (a.userName != null) { user_name = a.userName; };
 in
 {
   options = {
