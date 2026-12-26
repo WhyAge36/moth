@@ -10,7 +10,7 @@ pub type Timestamp = i64;
 /// The fixed set of folders Moth shows. There is no archive: mail stays in the
 /// inbox until it is deleted, and delete moves it to the server's trash folder.
 /// `Flagged` is a view over flagged mail rather than a folder on the server.
-/// Drafts have no icon of their own: they are listed at the top of Sent.
+/// Drafts have a folder of their own in the sidebar, after the bin.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash)]
 pub enum Folder {
     #[default]
@@ -30,7 +30,13 @@ impl Folder {
         Folder::Drafts,
     ];
     /// The folders with an icon in the sidebar, in order.
-    pub const SIDEBAR: [Folder; 4] = [Folder::Inbox, Folder::Sent, Folder::Flagged, Folder::Trash];
+    pub const SIDEBAR: [Folder; 5] = [
+        Folder::Inbox,
+        Folder::Sent,
+        Folder::Flagged,
+        Folder::Trash,
+        Folder::Drafts,
+    ];
 }
 
 /// Which accounts a profile shows. The first profile is always `All`.

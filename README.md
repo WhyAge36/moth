@@ -8,7 +8,7 @@ server. New mail arrives within seconds over IMAP IDLE, and everything else
 is synced every ten minutes. New mail, replies and forwards are written in Markdown in their own
 window and sent over SMTP as plain text plus HTML, with attachments, and a copy
 is saved to Sent. Closing an unsent mail saves it to the server's drafts, which
-are listed at the top of Sent. Without a config it shows demo mail.
+have their own folder. Without a config it shows demo mail.
 
 ## Develop
 
@@ -52,7 +52,7 @@ Nix, write that file by hand (see `config.example.toml`) and check it with
 |---|---|
 | `j` / `k`, arrows | next / previous mail (opening marks it read) |
 | `/` | search, `Esc` to close |
-| `1`-`4` | inbox, sent, flagged, bin |
+| `1`-`5` | inbox, sent, flagged, bin, drafts |
 | `[` / `]` | previous / next profile (or swipe sideways on the header or profile bar) |
 | `s` | flag |
 | `u` | mark unread (or read again) |
@@ -61,5 +61,5 @@ Nix, write that file by hand (see `config.example.toml`) and check it with
 | `Enter` | edit the selected draft |
 | `r` / `a` / `f` / `c` | reply / reply all / forward / new mail, each in its own window |
 | `Cmd`+`Enter` | send (in a compose window) |
-| `Tab` | take the first address suggestion (in To or Cc) |
-| `Esc`, `Cmd`+`W` | close the compose window, saving it as a draft if changed |
+| `Tab` / `Shift`+`Tab` | next / previous field in compose (takes an address suggestion when one shows) |
+| `Esc`, `Cmd`+`W` | close the compose window; asks to save or discard if anything was written |

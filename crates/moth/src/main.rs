@@ -138,6 +138,8 @@ struct Moth {
     contacts: Vec<moth_core::model::Address>,
     /// The last deleted mail, for undo.
     last_delete: Option<Deleted>,
+    /// Undo was pressed before the bin's copy was synced: do it then.
+    undo_waiting: bool,
     /// Accounts to sync again once their running sync is done: the server
     /// reported changes meanwhile, which that sync may have missed.
     remote_pending: BTreeSet<String>,
@@ -348,6 +350,7 @@ impl Moth {
             closed_sending: BTreeMap::new(),
             remote_pending: Default::default(),
             last_delete: None,
+            undo_waiting: false,
             contacts: Vec::new(),
             toast: None,
             now: Instant::now(),
@@ -851,13 +854,11 @@ impl Moth {
                 }
                 _ => match self.folder {
                     Folder::Flagged => m.flagged && m.folder != Folder::Trash,
-                    // Drafts are listed at the top of Sent.
-                    Folder::Sent => matches!(m.folder, Folder::Sent | Folder::Drafts),
                     folder => m.folder == folder,
                 },
             })
             .collect();
-        list.sort_by_key(|m| (m.folder != Folder::Drafts, std::cmp::Reverse(m.date)));
+        list.sort_by_key(|m| std::cmp::Reverse(m.date));
         list
     }
 
@@ -1074,23 +1075,41 @@ impl Moth {
     fn handle(&mut self, msg: Msg) -> Task<Msg> {
         match msg {
             Msg::Key(id, event) => {
-                if let keyboard::Event::KeyPressed { key, modifiers, .. } = &event
-                    && modifiers.command()
-                    && key.as_ref() == Key::Character("w")
-                {
-                    return window::close(id);
-                }
+                let cmd_w = matches!(&event, keyboard::Event::KeyPressed { key, modifiers, .. }
+                    if modifiers.command() && key.as_ref() == Key::Character("w"));
                 if id == self.main_window {
+                    if cmd_w {
+                        return window::close(id);
+                    }
                     return self.key(event);
+                }
+                // In compose, Cmd+W asks like the × does.
+                if cmd_w {
+                    return self.update(Msg::CloseRequested(id));
                 }
                 if let keyboard::Event::KeyPressed { key, modifiers, .. } = &event {
                     match key.as_ref() {
                         Key::Named(Named::Enter) if modifiers.command() => {
                             return self.update(Msg::Send(id));
                         }
-                        Key::Named(Named::Escape) => return window::close(id),
+                        // Esc asks to save or discard, like the ×; again, it
+                        // stops asking.
+                        Key::Named(Named::Escape) => return self.update(Msg::CloseRequested(id)),
+                        // Tab takes an address suggestion if one shows, else
+                        // moves on: To, Cc, Subject, body.
                         Key::Named(Named::Tab) => {
-                            return self.update(Msg::ComposerComplete(id, 0));
+                            let suggesting = self
+                                .composers
+                                .get(&id)
+                                .is_some_and(|c| !c.suggestions(&self.contacts).is_empty());
+                            if suggesting && !modifiers.shift() {
+                                return self.update(Msg::ComposerComplete(id, 0));
+                            }
+                            return if modifiers.shift() {
+                                iced::widget::operation::focus_previous()
+                            } else {
+                                iced::widget::operation::focus_next()
+                            };
                         }
                         _ => {}
                     }
@@ -1218,22 +1237,27 @@ impl Moth {
                     return Task::none();
                 };
                 let Some(id) = self.in_trash(&deleted) else {
-                    self.status = Some("Still moving it to the bin; undo in a moment".into());
+                    // The bin's copy is known once the sync after the delete
+                    // is done: undo then, by itself.
+                    self.undo_waiting = true;
+                    self.show(Toast::plain("Undoing\u{2026}"));
                     return Task::none();
                 };
+                self.undo_waiting = false;
                 self.status = None;
                 let folder = deleted.folder;
                 let Some(task) = self.try_change(id, Change::Restore(folder)) else {
                     return Task::none();
                 };
                 self.last_delete = None;
-                self.folder = if folder == Folder::Drafts {
-                    Folder::Sent
-                } else {
-                    folder
-                };
+                self.folder = folder;
                 self.search = None;
                 self.selected = Some(id);
+                self.show(Toast::plain(match folder {
+                    Folder::Sent => "Back in Sent",
+                    Folder::Drafts => "Back in Drafts",
+                    _ => "Back in Inbox",
+                }));
                 return task;
             }
             Msg::OpenAttachment(id, name) => {
@@ -1375,6 +1399,7 @@ impl Moth {
                 // Undo is for this delete only, even if this mail cannot be
                 // found again (no Message-ID).
                 self.last_delete = deleted;
+                self.undo_waiting = false;
                 self.selected = next;
                 self.show(if undoable {
                     Toast::with_hint("Moved to bin", "z to undo")
@@ -1643,9 +1668,19 @@ impl Moth {
                 if self.selected.is_none() {
                     self.select_first();
                 }
-                if self.remote_pending.remove(&account) {
-                    return self.sync(&account);
+                let mut tasks = Vec::new();
+                // An undo asked for before the bin's copy was known.
+                if self.undo_waiting
+                    && let Some(deleted) = &self.last_delete
+                    && deleted.account == account
+                    && self.in_trash(deleted).is_some()
+                {
+                    tasks.push(self.update(Msg::Undo));
                 }
+                if self.remote_pending.remove(&account) {
+                    tasks.push(self.sync(&account));
+                }
+                return Task::batch(tasks);
             }
         }
         Task::none()
@@ -1711,6 +1746,7 @@ impl Moth {
             Key::Character("2") => Msg::Folder(Folder::Sent),
             Key::Character("3") => Msg::Folder(Folder::Flagged),
             Key::Character("4") => Msg::Folder(Folder::Trash),
+            Key::Character("5") => Msg::Folder(Folder::Drafts),
             Key::Character("[") => {
                 self.cycle_profile(-1);
                 return Task::none();
@@ -1821,7 +1857,8 @@ impl Moth {
         let folder = match self.folder {
             _ if searching => None,
             Folder::Inbox => None,
-            Folder::Sent | Folder::Drafts => Some("Sent"),
+            Folder::Sent => Some("Sent"),
+            Folder::Drafts => Some("Drafts"),
             Folder::Flagged => Some("Flagged"),
             Folder::Trash => Some("Bin"),
         };
@@ -2846,7 +2883,7 @@ fn folder_icon(folder: Folder) -> Icon {
         Folder::Sent => Icon::Sent,
         Folder::Flagged => Icon::Flag,
         Folder::Trash => Icon::Trash,
-        Folder::Drafts => Icon::Compose,
+        Folder::Drafts => Icon::Draft,
     }
 }
 
@@ -3025,6 +3062,7 @@ mod tests {
             closed_sending: BTreeMap::new(),
             remote_pending: Default::default(),
             last_delete: None,
+            undo_waiting: false,
             contacts: Vec::new(),
             toast: None,
             now: Instant::now(),
@@ -3282,7 +3320,7 @@ mod tests {
     }
 
     #[test]
-    fn drafts_are_listed_first_in_sent() {
+    fn drafts_have_their_own_folder() {
         let mut moth = moth_with_store();
         let base = Message {
             account: "iCloud".into(),
@@ -3310,7 +3348,10 @@ mod tests {
         ];
         moth.folder = Folder::Sent;
         let ids: Vec<_> = moth.visible().iter().map(|m| m.id.0).collect();
-        assert_eq!(ids, [11, 10]);
+        assert_eq!(ids, [10]);
+        moth.folder = Folder::Drafts;
+        let ids: Vec<_> = moth.visible().iter().map(|m| m.id.0).collect();
+        assert_eq!(ids, [11]);
         moth.folder = Folder::Inbox;
         let ids: Vec<_> = moth.visible().iter().map(|m| m.id.0).collect();
         assert_eq!(ids, [12]);
@@ -3431,6 +3472,36 @@ mod tests {
             .find(|m| m.subject == subject)
             .unwrap()
             .id
+    }
+
+    #[test]
+    fn undo_before_the_bin_is_synced_happens_after_the_sync() {
+        let mut moth = moth_with_store();
+        moth.last_delete = Some(Deleted {
+            account: "iCloud".into(),
+            message_id: "late@x".into(),
+            folder: Folder::Inbox,
+            subject: "late".into(),
+            date: 7,
+        });
+        // Not in the bin yet: undo waits instead of doing nothing.
+        let _ = moth.update(Msg::Undo);
+        assert!(moth.undo_waiting);
+        assert!(moth.last_delete.is_some());
+
+        // The sync after the delete brings the bin's copy: undo happens.
+        add_mail(&mut moth, Folder::Trash, &[(20, "late@x", "late", 7)]);
+        moth.syncing.insert("iCloud".into());
+        let _ = moth.update(Msg::Synced("iCloud".into(), Ok(None)));
+        assert!(!moth.undo_waiting);
+        assert!(moth.last_delete.is_none());
+        assert_eq!(moth.selected, Some(id_of(&moth, "late")));
+        assert!(
+            moth.outbox
+                .iter()
+                .any(|a| a.change == Change::Restore(Folder::Inbox))
+                || moth.sending
+        );
     }
 
     #[test]
