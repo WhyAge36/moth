@@ -150,6 +150,21 @@ pub fn pane(_theme: &Theme) -> container::Style {
     }
 }
 
+/// A sheet that floats a little above the window: a soft shadow below it.
+/// `lift` from 0 (flat) to 1 (the open mail).
+pub fn sheet(lift: f32) -> impl Fn(&Theme) -> container::Style {
+    move |_theme| container::Style {
+        background: Some(palette().pane.into()),
+        border: Border::default().rounded(RADIUS),
+        shadow: iced::Shadow {
+            color: Color::from_rgba(0.0, 0.0, 0.0, 0.28 + 0.2 * lift),
+            offset: iced::Vector::new(0.0, 4.0 + 8.0 * lift),
+            blur_radius: 14.0 + 22.0 * lift,
+        },
+        ..container::Style::default()
+    }
+}
+
 /// A borderless button that only shows a background on hover.
 pub fn ghost(_theme: &Theme, status: button::Status) -> button::Style {
     button::Style {

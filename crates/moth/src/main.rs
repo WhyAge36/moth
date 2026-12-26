@@ -7,6 +7,7 @@
 mod compose;
 mod demo;
 mod icons;
+mod letter;
 mod links;
 #[cfg(target_os = "macos")]
 mod macos;
@@ -17,7 +18,7 @@ use iced::keyboard::{self, Key, key::Named};
 use iced::mouse::ScrollDelta;
 use iced::widget::{
     Column, Space, button, column, container, mouse_area, operation, responsive, rich_text, row,
-    scrollable, space, span, text, text_input,
+    rule, scrollable, space, span, text, text_input,
 };
 use std::collections::BTreeMap;
 use std::time::{Duration, Instant};
@@ -122,6 +123,8 @@ struct Moth {
     sending: bool,
     main_window: window::Id,
     composers: BTreeMap<window::Id, Composer>,
+    /// When the open mail was opened, while its animation runs.
+    opened_at: Option<Instant>,
     /// A short confirmation at the bottom, and when it appeared.
     toast: Option<(Toast, Instant)>,
     /// The latest animation frame; only advances while something moves.
@@ -259,6 +262,7 @@ impl Moth {
             contacts: Vec::new(),
             toast: None,
             now: Instant::now(),
+            opened_at: None,
         };
 
         // A missing config is not an error: Moth shows demo mail until accounts
@@ -399,7 +403,7 @@ impl Moth {
     /// The toast, fading in and out, floating at the bottom of the window.
     fn toast_view(&self) -> Option<Element<'_, Msg>> {
         let (toast, since) = self.toast.as_ref()?;
-        let t = self.now.saturating_duration_since(*since).as_secs_f32();
+        let t = self.clock().saturating_duration_since(*since).as_secs_f32();
         let total = TOAST_TIME.as_secs_f32();
         // Ease in over 0.18 s, hold, ease out over the last 0.45 s.
         let alpha = (t / 0.18).min(1.0).min(((total - t) / 0.45).max(0.0));
@@ -445,29 +449,42 @@ impl Moth {
     }
 
     /// A small accent dot that breathes while mail is syncing.
+    /// "Syncing", breathing softly next to the title while mail syncs.
     fn sync_pulse(&self) -> Element<'_, Msg> {
-        let alpha = if self.syncing > 0 {
-            let t = self
-                .now
-                .saturating_duration_since(START.with(|s| *s))
-                .as_secs_f32();
-            0.3 + 0.7 * (0.5 + 0.5 * (t * std::f32::consts::TAU / 1.6).sin())
-        } else {
-            0.0
-        };
-        let colour = iced::Color {
-            a: alpha,
-            ..style::accent()
-        };
-        container(space())
-            .width(6)
-            .height(6)
-            .style(move |_theme: &Theme| container::Style {
-                background: Some(colour.into()),
-                border: iced::Border::default().rounded(3),
-                ..container::Style::default()
+        if self.syncing == 0 {
+            return space().into();
+        }
+        let t = self
+            .now
+            .saturating_duration_since(START.with(|s| *s))
+            .as_secs_f32();
+        let alpha = 0.45 + 0.55 * (0.5 + 0.5 * (t * std::f32::consts::TAU / 1.8).sin());
+        text("Syncing")
+            .size(12)
+            .font(style::text(Weight::Semibold))
+            .color(iced::Color {
+                a: alpha,
+                ..style::muted()
             })
             .into()
+    }
+
+    /// The time to draw animations at: the latest frame, or now if frames
+    /// lag behind (the view then still shows the right moment).
+    fn clock(&self) -> Instant {
+        self.now.max(Instant::now())
+    }
+
+    /// How far the open animation is, 0 to 1, eased.
+    fn open_progress(&self) -> f32 {
+        let Some(at) = self.opened_at else {
+            return 1.0;
+        };
+        let t = (self.clock().saturating_duration_since(at).as_secs_f32()
+            / OPEN_TIME.as_secs_f32())
+        .clamp(0.0, 1.0);
+        // Ease out: quick at first, settling gently.
+        1.0 - (1.0 - t).powi(3)
     }
 
     fn is_draft(&self, id: MessageId) -> bool {
@@ -774,7 +791,21 @@ impl Moth {
         self.switch_profile(next as usize);
     }
 
+    /// Opening another mail starts at its top, with the open animation.
     fn update(&mut self, msg: Msg) -> Task<Msg> {
+        let before = self.selected;
+        let task = self.handle(msg);
+        if self.selected != before && self.selected.is_some() {
+            self.opened_at = Some(Instant::now());
+            return Task::batch([
+                task,
+                operation::snap_to(READER_ID, scrollable::RelativeOffset::START),
+            ]);
+        }
+        task
+    }
+
+    fn handle(&mut self, msg: Msg) -> Task<Msg> {
         match msg {
             Msg::Key(id, event) => {
                 if let keyboard::Event::KeyPressed { key, modifiers, .. } = &event
@@ -851,6 +882,12 @@ impl Moth {
             }
             Msg::Frame(at) => {
                 self.now = at;
+                if self
+                    .opened_at
+                    .is_some_and(|since| at.saturating_duration_since(since) >= OPEN_TIME)
+                {
+                    self.opened_at = None;
+                }
                 if self
                     .toast
                     .as_ref()
@@ -1214,6 +1251,12 @@ impl Moth {
             Msg::WindowOpened(id) => {
                 let hide =
                     window::run(id, macos::hide_traffic_lights).map(Msg::TrafficLightsHidden);
+                if let Some(subject) = screenshot::open()
+                    && id == self.main_window
+                    && let Some(m) = self.messages.iter().find(|m| m.subject.contains(&subject))
+                {
+                    self.selected = Some(m.id);
+                }
                 if screenshot::toast() && id == self.main_window {
                     self.show(Toast::with_hint("Moved to bin", "z to undo"));
                 }
@@ -1235,6 +1278,12 @@ impl Moth {
             }
             #[cfg(not(target_os = "macos"))]
             Msg::WindowOpened(id) => {
+                if let Some(subject) = screenshot::open()
+                    && id == self.main_window
+                    && let Some(m) = self.messages.iter().find(|m| m.subject.contains(&subject))
+                {
+                    self.selected = Some(m.id);
+                }
                 if screenshot::toast() && id == self.main_window {
                     self.show(Toast::with_hint("Moved to bin", "z to undo"));
                 }
@@ -1350,7 +1399,7 @@ impl Moth {
             .map(|account| Subscription::run_with(Watched(account.clone()), watch))
             .collect();
         // Frames only while something animates, so Moth idles otherwise.
-        let animating = self.toast.is_some() || self.syncing > 0;
+        let animating = self.toast.is_some() || self.syncing > 0 || self.opened_at.is_some();
         let frames = if animating {
             window::frames().map(Msg::Frame)
         } else {
@@ -1678,9 +1727,9 @@ impl Moth {
             let peek = if others.is_empty() { 0.0 } else { 120.0 };
             let min_height = (size.height - peek).max(0.0);
 
-            let body = container(message_view(message, 26.0))
-                .padding(iced::Padding::new(18.0).top(0))
-                .max_width(820);
+            let body = container(message_view(message, 28.0))
+                .padding(iced::Padding::new(30.0).top(0).bottom(36))
+                .max_width(720);
             // A row is as tall as its tallest child: the zero-width space
             // gives the sheet its minimum height.
             let main = container(row![
@@ -1689,9 +1738,36 @@ impl Moth {
             ])
             .padding(10)
             .width(Length::Fill)
-            .style(style::pane);
+            .style(style::sheet(1.0));
 
-            let mut sheets = column![main].spacing(12);
+            // Opening a mail: the sheet's content fades in under a cover in
+            // the sheet's own colour, and the whole stack rises a little.
+            let progress = self.open_progress();
+            let main: Element<'_, Msg> = if progress < 1.0 {
+                let cover = iced::Color {
+                    a: 1.0 - progress,
+                    ..style::palette().pane
+                };
+                iced::widget::stack![
+                    main,
+                    container(space())
+                        .width(Length::Fill)
+                        .height(Length::Fill)
+                        .style(move |_theme: &Theme| container::Style {
+                            background: Some(cover.into()),
+                            border: iced::Border::default().rounded(style::RADIUS),
+                            ..container::Style::default()
+                        }),
+                ]
+                .into()
+            } else {
+                main.into()
+            };
+            let rise = 14.0 * (1.0 - progress);
+
+            let mut sheets = column![main]
+                .spacing(14)
+                .padding(iced::Padding::new(0.0).top(rise).bottom(24));
             if !others.is_empty() {
                 sheets = sheets.push(
                     container(
@@ -1704,14 +1780,15 @@ impl Moth {
                 );
                 for other in &others {
                     sheets = sheets.push(
-                        container(container(message_view(other, 18.0)).max_width(820))
-                            .padding(28)
+                        container(container(message_view(other, 19.0)).max_width(720))
+                            .padding([30, 40])
                             .width(Length::Fill)
-                            .style(style::pane),
+                            .style(style::sheet(0.5)),
                     );
                 }
             }
             scrollable(sheets)
+                .id(READER_ID)
                 .direction(scrollable::Direction::Vertical(
                     scrollable::Scrollbar::hidden(),
                 ))
@@ -1771,6 +1848,12 @@ fn unique_path(dir: &std::path::Path, name: &str) -> std::path::PathBuf {
         .find(|p| !p.exists())
         .expect("some name is free")
 }
+
+/// How long opening a mail animates.
+const OPEN_TIME: Duration = Duration::from_millis(320);
+
+/// The reader's scrollable, to jump back to the top.
+const READER_ID: &str = "reader";
 
 /// How long a toast stays, fade included.
 const TOAST_TIME: Duration = Duration::from_millis(2600);
@@ -1908,7 +1991,8 @@ fn message_view(message: &Message, subject_size: f32) -> Element<'_, Msg> {
             .vertical_spacing(6),
         )
     };
-    page.push(body_view(&message.body)).into()
+    page.push(body_view(&message.body, subject_size < 20.0))
+        .into()
 }
 
 /// "to Zoe, Luca and 3 more": who else got this mail, by first name.
@@ -1927,23 +2011,116 @@ fn recipients_line(message: &Message) -> String {
     }
 }
 
-/// The body as text, with web and mail addresses as links.
-fn body_view(body: &str) -> Element<'_, Msg> {
-    let spans: Vec<_> = links::split(body)
-        .into_iter()
-        .map(|piece| match piece {
-            links::Piece::Text(t) => span(t),
-            links::Piece::Link { text, target } => span(text)
-                .color(style::accent())
-                .underline(true)
-                .link(target),
-        })
-        .collect();
-    rich_text(spans)
-        .size(15)
-        .line_height(1.5)
+/// The body as a letter: paragraphs, headings, quotes, lists and a quiet
+/// signature, with inline bold, italics and links. `compact` is for the
+/// sender's other mail below the open one.
+fn body_view(body: &str, compact: bool) -> Element<'static, Msg> {
+    let size = if compact { 15.0 } else { 16.0 };
+    let mut page = column![].spacing(if compact { 10 } else { 14 });
+    for block in letter::blocks(body) {
+        let element: Element<'static, Msg> = match block {
+            letter::Block::Paragraph(text) => match letter::lone_link(&text) {
+                Some(letter::Lone::Url(label, target)) => {
+                    rich_text([span(label).color(style::muted()).link(target)])
+                        .size(size - 3.0)
+                        .on_link_click(Msg::Link)
+                        .into()
+                }
+                Some(letter::Lone::Action(label, target)) => {
+                    rich_text([span(format!("{label} \u{2192}"))
+                        .font(style::text(Weight::Semibold))
+                        .color(style::accent())
+                        .link(target)])
+                    .size(size)
+                    .line_height(1.6)
+                    .on_link_click(Msg::Link)
+                    .into()
+                }
+                None => rich(&text, size, style::text_color()),
+            },
+            letter::Block::Heading(text) => container(
+                rich_text(spans(&text, style::text_color(), Weight::Bold))
+                    .size(size + 3.0)
+                    .line_height(1.35)
+                    .font(style::display(Weight::Bold))
+                    .on_link_click(Msg::Link),
+            )
+            .padding(iced::Padding::new(0.0).top(6))
+            .into(),
+            letter::Block::Quote(text) => container(rich(&text, size - 1.0, style::muted()))
+                .padding([10, 16])
+                .width(Length::Fill)
+                .style(|_theme: &Theme| container::Style {
+                    background: Some(style::palette().hover.into()),
+                    border: iced::Border::default().rounded(10),
+                    ..container::Style::default()
+                })
+                .into(),
+            letter::Block::List(numbered, items) => {
+                column(items.iter().enumerate().map(|(i, item)| {
+                    let marker = if numbered {
+                        format!("{}.", i + 1)
+                    } else {
+                        "\u{2022}".into()
+                    };
+                    row![
+                        text(marker)
+                            .size(size)
+                            .line_height(1.6)
+                            .color(style::muted())
+                            .width(22),
+                        rich(item, size, style::text_color()),
+                    ]
+                    .into()
+                }))
+                .spacing(4)
+                .into()
+            }
+            letter::Block::Rule => container(rule::horizontal(1).style(style::divider))
+                .padding([8, 0])
+                .into(),
+            letter::Block::Signature(text) => container(rich(&text, size - 2.0, style::faint()))
+                .padding(iced::Padding::new(0.0).top(6))
+                .into(),
+        };
+        page = page.push(element);
+    }
+    page.into()
+}
+
+/// One block of formatted text.
+fn rich(text: &str, size: f32, colour: iced::Color) -> Element<'static, Msg> {
+    rich_text(spans(text, colour, Weight::Normal))
+        .size(size)
+        .line_height(1.6)
         .on_link_click(Msg::Link)
         .into()
+}
+
+fn spans(
+    text: &str,
+    colour: iced::Color,
+    weight: Weight,
+) -> Vec<iced::widget::text::Span<'static, String>> {
+    letter::runs(text)
+        .into_iter()
+        .map(|run| {
+            let font = iced::Font {
+                weight: if run.bold { Weight::Bold } else { weight },
+                style: if run.italic {
+                    iced::font::Style::Italic
+                } else {
+                    iced::font::Style::Normal
+                },
+                ..style::BODY
+            };
+            let piece = span(run.text).font(font);
+            match run.link {
+                Some(target) => piece.color(style::accent()).link(target),
+                None => piece.color(colour),
+            }
+        })
+        .collect()
 }
 
 /// A single line of text that takes the remaining width and is cut off at its
@@ -2124,6 +2301,7 @@ mod tests {
             contacts: Vec::new(),
             toast: None,
             now: Instant::now(),
+            opened_at: None,
         };
         moth.reload();
         moth.select_first();

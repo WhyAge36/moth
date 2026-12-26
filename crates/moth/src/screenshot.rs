@@ -18,6 +18,15 @@ pub fn compose() -> bool {
     cfg!(feature = "screenshot") && std::env::var_os("MOTH_SCREENSHOT_COMPOSE").is_some()
 }
 
+/// `MOTH_SCREENSHOT_OPEN=<text>`: open the newest mail whose subject
+/// contains the text.
+pub fn open() -> Option<String> {
+    if !cfg!(feature = "screenshot") {
+        return None;
+    }
+    std::env::var("MOTH_SCREENSHOT_OPEN").ok()
+}
+
 /// With `MOTH_SCREENSHOT_TOAST` set, show a toast at startup.
 pub fn toast() -> bool {
     cfg!(feature = "screenshot") && std::env::var_os("MOTH_SCREENSHOT_TOAST").is_some()
@@ -54,7 +63,16 @@ pub fn after_open(id: window::Id) -> Task<Msg> {
         .and_then(|s| s.parse().ok())
         .unwrap_or(6);
     Task::perform(
-        async move { std::thread::sleep(std::time::Duration::from_secs(delay)) },
+        // Wait on another thread: a blocking sleep here would stall the
+        // app's runtime, and with it animation frames.
+        async move {
+            let (done, wait) = iced::futures::channel::oneshot::channel();
+            std::thread::spawn(move || {
+                std::thread::sleep(std::time::Duration::from_secs(delay));
+                let _ = done.send(());
+            });
+            let _ = wait.await;
+        },
         |()| (),
     )
     .then(move |()| window::screenshot(id))

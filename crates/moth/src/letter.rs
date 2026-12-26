@@ -1,0 +1,542 @@
+//! Turns a plain-text body into something that reads like a letter:
+//! paragraphs, headings, quotes, lists, a quiet signature, and inline bold,
+//! italics and tidy links. Plain-text mail (and the text part of HTML
+//! newsletters) is full of hard wraps, runs of blank lines, invisible
+//! filler characters and raw tracking URLs; this cleans all of that up.
+
+use crate::links;
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Block {
+    Heading(String),
+    Paragraph(String),
+    /// Quoted lines, one level of `>` removed.
+    Quote(String),
+    /// List items, without their markers; `true` for numbered lists.
+    List(bool, Vec<String>),
+    Rule,
+    /// Everything after a `-- ` line.
+    Signature(String),
+}
+
+/// A piece of text in a paragraph and how it looks.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct Run {
+    pub text: String,
+    pub bold: bool,
+    pub italic: bool,
+    pub link: Option<String>,
+}
+
+pub fn blocks(body: &str) -> Vec<Block> {
+    let clean = clean(body);
+    let mut out = Vec::new();
+    let mut signature: Option<Vec<&str>> = None;
+
+    for paragraph in clean.split("\n\n") {
+        let lines: Vec<&str> = paragraph.lines().filter(|l| !l.trim().is_empty()).collect();
+        if lines.is_empty() {
+            continue;
+        }
+        if let Some(sig) = &mut signature {
+            if !sig.is_empty() {
+                sig.push("");
+            }
+            sig.extend(lines);
+            continue;
+        }
+        // A "-- " line starts the signature, even mid-paragraph.
+        if let Some(i) = lines.iter().position(|l| l.trim_end() == "--") {
+            if i > 0 {
+                out.extend(block(&lines[..i]));
+            }
+            signature = Some(lines[i + 1..].to_vec());
+            continue;
+        }
+        out.extend(block(&lines));
+    }
+    if let Some(sig) = signature.filter(|s| !s.is_empty()) {
+        out.push(Block::Signature(sig.join("\n")));
+    }
+    // Newsletters repeat lines ("View in browser" twice) once their
+    // pictures are gone.
+    out.dedup_by(|a, b| match (visible(a), visible(b)) {
+        (Some(a), Some(b)) => a == b,
+        _ => false,
+    });
+    promote_headings(&mut out);
+    out
+}
+
+/// A block's text as shown, so repeats with different tracking links count
+/// as the same.
+fn visible(block: &Block) -> Option<String> {
+    match block {
+        Block::Paragraph(t) | Block::Heading(t) => {
+            Some(runs(t).into_iter().map(|r| r.text).collect())
+        }
+        _ => None,
+    }
+}
+
+/// A short line on its own before a long paragraph is a section title in
+/// all but name (the text version of an HTML heading). Greetings are not.
+fn promote_headings(blocks: &mut [Block]) {
+    const GREETINGS: [&str; 16] = [
+        "hallo", "hoi", "hi", "hey", "hello", "dear", "lieber", "liebe", "liebi", "guten",
+        "grüezi", "sehr", "salut", "ciao", "bonjour", "good",
+    ];
+    for i in 1..blocks.len().saturating_sub(1) {
+        let Block::Paragraph(text) = &blocks[i] else {
+            continue;
+        };
+        let next_is_long = matches!(&blocks[i + 1], Block::Paragraph(t) if t.chars().count() >= 80);
+        let words = text.split_whitespace().count();
+        let first = text
+            .split_whitespace()
+            .next()
+            .unwrap_or_default()
+            .to_lowercase();
+        let heading = next_is_long
+            && (1..=8).contains(&words)
+            && text.chars().filter(|c| c.is_alphabetic()).count() >= 4
+            && text.chars().count() <= 50
+            && !text.contains('\n')
+            && !text.ends_with(['.', ',', ':', ';', '!', '?'])
+            && !text.contains("http")
+            // Bylines and nav rows: "Von Redaktion • 24. Dez.", "A | B".
+            && !text.contains(['\u{2022}', '|', '\u{00b7}'])
+            && !text.contains('@')
+            && !GREETINGS.contains(&first.trim_matches(|c: char| !c.is_alphabetic()));
+        if heading {
+            blocks[i] = Block::Heading(text.clone());
+        }
+    }
+}
+
+/// How a paragraph that is nothing but a link should look.
+pub enum Lone {
+    /// A bare URL, usually a picture in the original: small and quiet.
+    Url(String, String),
+    /// "Label ↗": a button in the original. The label becomes the link.
+    Action(String, String),
+}
+
+pub fn lone_link(text: &str) -> Option<Lone> {
+    let runs = runs(text);
+    match runs.as_slice() {
+        [only] => only
+            .link
+            .clone()
+            .filter(|t| !t.starts_with("mailto:"))
+            .map(|target| Lone::Url(only.text.clone(), target)),
+        [label, arrow]
+            if label.link.is_none()
+                && arrow.text == "\u{2197}"
+                && label.text.trim().chars().count() <= 48 =>
+        {
+            Some(Lone::Action(
+                label.text.trim().to_owned(),
+                arrow.link.clone().unwrap_or_default(),
+            ))
+        }
+        _ => None,
+    }
+}
+
+fn block(lines: &[&str]) -> Vec<Block> {
+    // Long lines mean the sender did not hard-wrap: each long line is a
+    // paragraph of its own (HTML mail turned into text often separates its
+    // paragraphs with a single line break). Runs of short lines, like an
+    // address, stay together.
+    let unwrapped = lines.iter().any(|l| l.trim().chars().count() > 90);
+    if unwrapped && lines.len() > 1 {
+        let mut out = Vec::new();
+        let mut short: Vec<&str> = Vec::new();
+        for line in lines {
+            if line.trim().chars().count() >= 48 {
+                if !short.is_empty() {
+                    out.extend(single(&std::mem::take(&mut short)));
+                }
+                out.extend(single(&[line]));
+            } else {
+                short.push(line);
+            }
+        }
+        if !short.is_empty() {
+            out.extend(single(&short));
+        }
+        return out;
+    }
+    single(lines).into_iter().collect()
+}
+
+fn single(lines: &[&str]) -> Option<Block> {
+    let first = lines[0].trim();
+    if lines.iter().all(|l| l.trim_start().starts_with('>')) {
+        let text: Vec<&str> = lines
+            .iter()
+            .map(|l| {
+                let l = l.trim_start().strip_prefix('>').unwrap_or(l);
+                l.strip_prefix(' ').unwrap_or(l)
+            })
+            .collect();
+        return Some(Block::Quote(reflow(&text)));
+    }
+    if lines.len() == 1 {
+        if first.len() >= 3 && first.chars().all(|c| "-_=*~·•".contains(c)) {
+            return Some(Block::Rule);
+        }
+        if let Some(heading) = first.strip_prefix('#') {
+            return Some(Block::Heading(
+                heading.trim_start_matches('#').trim().to_owned(),
+            ));
+        }
+        if let Some(inner) = first.strip_prefix("**").and_then(|r| r.strip_suffix("**"))
+            && !inner.contains("**")
+        {
+            return Some(Block::Heading(inner.trim().to_owned()));
+        }
+        let letters: Vec<char> = first.chars().filter(|c| c.is_alphabetic()).collect();
+        if letters.len() >= 4
+            && first.chars().count() <= 60
+            && letters.iter().all(|c| !c.is_lowercase())
+        {
+            return Some(Block::Heading(first.to_owned()));
+        }
+    }
+    let items: Option<Vec<(bool, &str)>> = lines.iter().map(|l| list_item(l)).collect();
+    if let Some(items) = items {
+        let numbered = items.iter().all(|(n, _)| *n);
+        return Some(Block::List(
+            numbered,
+            items.into_iter().map(|(_, t)| t.to_owned()).collect(),
+        ));
+    }
+    let trimmed: Vec<&str> = lines.iter().map(|l| l.trim()).collect();
+    Some(Block::Paragraph(reflow(&trimmed)))
+}
+
+/// `- item`, `* item`, `• item` or `1. item` / `1) item`.
+fn list_item(line: &str) -> Option<(bool, &str)> {
+    let line = line.trim_start();
+    for marker in ["- ", "* ", "• ", "· ", "– "] {
+        if let Some(rest) = line.strip_prefix(marker) {
+            return Some((false, rest.trim()));
+        }
+    }
+    let digits = line.chars().take_while(char::is_ascii_digit).count();
+    if (1..=3).contains(&digits) {
+        let rest = &line[digits..];
+        if let Some(rest) = rest.strip_prefix(". ").or_else(|| rest.strip_prefix(") ")) {
+            return Some((true, rest.trim()));
+        }
+    }
+    None
+}
+
+/// Joins hard-wrapped lines back into flowing text, but keeps short lines
+/// (addresses, "Liebe Grüsse / Jonas") on their own. A line counts as
+/// wrapped when it is about as long as the longest line around it.
+fn reflow(lines: &[&str]) -> String {
+    let longest = lines.iter().map(|l| l.chars().count()).max().unwrap_or(0);
+    let wrap_at = 48.max(longest * 7 / 10);
+    let mut out = String::new();
+    for (i, line) in lines.iter().enumerate() {
+        out.push_str(line);
+        if i + 1 < lines.len() {
+            out.push(if line.chars().count() >= wrap_at {
+                ' '
+            } else {
+                '\n'
+            });
+        }
+    }
+    out
+}
+
+/// Normalises line endings and spaces, drops invisible filler characters
+/// (newsletters pad their preview text with them) and collapses runs of
+/// blank lines.
+fn clean(body: &str) -> String {
+    let body = body.replace("\r\n", "\n").replace('\r', "\n");
+    let mut out = String::with_capacity(body.len());
+    let mut blank = 0;
+    for line in body.lines() {
+        let line: String = line
+            .chars()
+            .filter(|c| {
+                !matches!(
+                    c,
+                    '\u{200b}'..='\u{200f}' | '\u{034f}' | '\u{feff}' | '\u{ad}' | '\u{2060}'
+                )
+            })
+            .map(|c| if c == '\u{a0}' || c == '\t' { ' ' } else { c })
+            .collect();
+        // "Hallo ," from a newsletter's empty name field.
+        let line = line.trim_end().replace(" ,", ",");
+        let line = line.as_str();
+        if line.trim().is_empty() {
+            blank += 1;
+            continue;
+        }
+        if !out.is_empty() {
+            out.push_str(if blank > 0 { "\n\n" } else { "\n" });
+        }
+        blank = 0;
+        out.push_str(line);
+    }
+    out
+}
+
+/// Inline formatting: `**bold**`, `*italic*`/`_italic_`, and links. A link
+/// in brackets after its label (`Read more [https://…]`) becomes a small
+/// arrow, and long bare URLs show only their site.
+pub fn runs(text: &str) -> Vec<Run> {
+    let mut out: Vec<Run> = Vec::new();
+    for piece in links::split(text) {
+        match piece {
+            links::Piece::Link { text, target } => {
+                let label = if target.starts_with("mailto:") {
+                    text.to_owned()
+                } else {
+                    short_url(text)
+                };
+                // `[url]` / `<url>` right after a label: drop the brackets.
+                if let Some(last) = out.last_mut()
+                    && last.link.is_none()
+                    && (last.text.ends_with('[') || last.text.ends_with('<'))
+                {
+                    last.text.pop();
+                    if last.text.ends_with(' ') && !last.text.trim().is_empty() {
+                        last.text.pop();
+                        last.text.push('\u{a0}');
+                    }
+                    out.push(Run {
+                        text: "\u{2197}".into(),
+                        link: Some(target),
+                        ..Run::default()
+                    });
+                    continue;
+                }
+                out.push(Run {
+                    text: label,
+                    link: Some(target),
+                    ..Run::default()
+                });
+            }
+            links::Piece::Text(t) => {
+                // A closing bracket left over from `[url]`.
+                let t = match out.last() {
+                    Some(r) if r.text == "\u{2197}" => t.strip_prefix([']', '>']).unwrap_or(t),
+                    _ => t,
+                };
+                out.extend(emphasis(t));
+            }
+        }
+    }
+    out.retain(|r| !r.text.is_empty());
+    out
+}
+
+/// `https://www.example.ch/very/long/path?x=1` shows as `example.ch/very/…`.
+fn short_url(url: &str) -> String {
+    if url.chars().count() <= 40 {
+        return url.to_owned();
+    }
+    let rest = url.split_once("://").map_or(url, |(_, r)| r);
+    let rest = rest.strip_prefix("www.").unwrap_or(rest);
+    let (host, path) = rest.split_once('/').unwrap_or((rest, ""));
+    let first = path.split(['/', '?', '#']).next().unwrap_or("");
+    if first.is_empty() || first.len() > 20 {
+        format!("{host} \u{2197}")
+    } else {
+        format!("{host}/{first}/\u{2026}")
+    }
+}
+
+fn emphasis(text: &str) -> Vec<Run> {
+    let mut out = Vec::new();
+    let mut plain = String::new();
+    let mut rest = text;
+    while !rest.is_empty() {
+        let found = ["**", "__", "*", "_"].iter().find_map(|mark| {
+            let after = rest.strip_prefix(mark)?;
+            // Only at a word start, and with text right after the marker.
+            let starts_word = plain
+                .chars()
+                .next_back()
+                .is_none_or(|c| !c.is_alphanumeric());
+            if !starts_word || after.starts_with(char::is_whitespace) {
+                return None;
+            }
+            let end = after.find(mark)?;
+            let inner = &after[..end];
+            let closes_word = after[end + mark.len()..]
+                .chars()
+                .next()
+                .is_none_or(|c| !c.is_alphanumeric());
+            (!inner.is_empty() && !inner.ends_with(' ') && !inner.contains('\n') && closes_word)
+                .then_some((mark.len() == 2, inner, mark.len() * 2 + inner.len()))
+        });
+        match found {
+            Some((bold, inner, used)) => {
+                if !plain.is_empty() {
+                    out.push(Run {
+                        text: std::mem::take(&mut plain),
+                        ..Run::default()
+                    });
+                }
+                out.push(Run {
+                    text: inner.to_owned(),
+                    bold,
+                    italic: !bold,
+                    ..Run::default()
+                });
+                rest = &rest[used..];
+            }
+            None => {
+                let c = rest.chars().next().expect("not empty");
+                plain.push(c);
+                rest = &rest[c.len_utf8()..];
+            }
+        }
+    }
+    if !plain.is_empty() {
+        out.push(Run {
+            text: plain,
+            ..Run::default()
+        });
+    }
+    out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn paragraphs_reflow_and_blank_runs_collapse() {
+        let body = "Hoi Zoe\r\n\r\n\r\n\r\nThis line was wrapped by the sender's mail program at\r\nseventy characters.\r\n\r\nLiebe Grüsse\r\nJonas\r\n";
+        assert_eq!(
+            blocks(body),
+            [
+                Block::Paragraph("Hoi Zoe".into()),
+                Block::Paragraph(
+                    "This line was wrapped by the sender's mail program at seventy characters."
+                        .into()
+                ),
+                Block::Paragraph("Liebe Grüsse\nJonas".into()),
+            ]
+        );
+    }
+
+    #[test]
+    fn unwrapped_paragraphs_split_on_single_breaks() {
+        let long = "Wir freuen uns, dich zur ersten Mitglieder-Versammlung im neuen Jahr einzuladen: am Montag.";
+        let body = format!(
+            "Diese Mail geht an die Mitglieder der Musikverein Seeland\nLieber Jonas\n{long}\nHerzlich\nNina"
+        );
+        assert_eq!(
+            blocks(&body),
+            [
+                Block::Paragraph("Diese Mail geht an die Mitglieder der Musikverein Seeland".into()),
+                Block::Paragraph("Lieber Jonas".into()),
+                Block::Paragraph(long.into()),
+                Block::Paragraph("Herzlich\nNina".into()),
+            ]
+        );
+    }
+
+    #[test]
+    fn newsletter_cleanup() {
+        let long = "Mit dem Geschenkabo bekommt die beschenkte Person ein Jahr Lesekreis: Zugang zu allen Inhalten online und zum Journal.";
+        let body = format!(
+            "Hallo Zoe\n\nIm Browser ansehen [https://x.ch/1]\n\nIm Browser ansehen [https://x.ch/2]\n\nEin Jahr Lesekreis\n\n{long}\n\nLieber Jonas\n\n{long}"
+        );
+        assert_eq!(
+            blocks(&body),
+            [
+                Block::Paragraph("Hallo Zoe".into()),
+                Block::Paragraph("Im Browser ansehen [https://x.ch/1]".into()),
+                Block::Heading("Ein Jahr Lesekreis".into()),
+                Block::Paragraph(long.into()),
+                Block::Paragraph("Lieber Jonas".into()),
+                Block::Paragraph(long.into()),
+            ]
+        );
+        assert!(matches!(
+            lone_link("Zeitung-Abo verschenken [https://zeitung.example.ch/r/abc]"),
+            Some(Lone::Action(label, target)) if label == "Zeitung-Abo verschenken" && target.ends_with("abc")
+        ));
+        assert!(matches!(
+            lone_link("https://zeitung.example.ch/r/1a2b3c4d?m=00000000-0000-0000"),
+            Some(Lone::Url(..))
+        ));
+        assert!(lone_link("Write to zoe@example.ch").is_none());
+    }
+
+    #[test]
+    fn invisible_filler_is_dropped() {
+        let body = "\u{034f} \u{200c} \u{a0}\u{034f}\n\nReal text";
+        assert_eq!(blocks(body), [Block::Paragraph("Real text".into())]);
+    }
+
+    #[test]
+    fn structure_is_recognised() {
+        let body = "# Agenda\n\nWHAT HAPPENS NEXT\n\n- first\n- second\n\n1. one\n2) two\n\n> quoted\n> text\n\n-----\n\nBye\n-- \nZoe Keller\nBern";
+        assert_eq!(
+            blocks(body),
+            [
+                Block::Heading("Agenda".into()),
+                Block::Heading("WHAT HAPPENS NEXT".into()),
+                Block::List(false, vec!["first".into(), "second".into()]),
+                Block::List(true, vec!["one".into(), "two".into()]),
+                Block::Quote("quoted\ntext".into()),
+                Block::Rule,
+                Block::Paragraph("Bye".into()),
+                Block::Signature("Zoe Keller\nBern".into()),
+            ]
+        );
+    }
+
+    #[test]
+    fn short_lines_are_not_headings() {
+        assert_eq!(blocks("Hoi"), [Block::Paragraph("Hoi".into())]);
+        assert_eq!(blocks("SBB"), [Block::Paragraph("SBB".into())]);
+    }
+
+    #[test]
+    fn inline_emphasis() {
+        let r = runs("a **bold** and *soft* word, snake_case_name stays");
+        let styled: Vec<(&str, bool, bool)> = r
+            .iter()
+            .map(|r| (r.text.as_str(), r.bold, r.italic))
+            .collect();
+        assert_eq!(
+            styled,
+            [
+                ("a ", false, false),
+                ("bold", true, false),
+                (" and ", false, false),
+                ("soft", false, true),
+                (" word, snake_case_name stays", false, false),
+            ]
+        );
+    }
+
+    #[test]
+    fn bracketed_and_long_links_are_tidied() {
+        let r = runs("Zeitung [https://zeitung.example.ch/r/5e6f7a8b?m=00000000-0000-0000] today");
+        let text: String = r.iter().map(|r| r.text.as_str()).collect();
+        assert_eq!(text, "Zeitung\u{a0}\u{2197} today");
+        assert!(
+            r.iter()
+                .any(|r| r.link.as_deref().is_some_and(|l| l.contains("5e6f7a8b")))
+        );
+
+        let r = runs("see https://www.example.ch/news/2026/12/a-very-long-article-name-here");
+        assert_eq!(r[1].text, "example.ch/news/\u{2026}");
+        assert_eq!(runs("https://ethz.ch")[0].text, "https://ethz.ch");
+    }
+}
