@@ -209,7 +209,10 @@ pub fn search(_theme: &Theme, status: text_input::Status) -> text_input::Style {
         background: Background::Color(palette().window),
         border: Border {
             color: if matches!(status, text_input::Status::Focused { .. }) {
-                palette().faint
+                Color {
+                    a: 0.6,
+                    ..palette().accent
+                }
             } else {
                 palette().selected
             },

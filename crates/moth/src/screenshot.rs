@@ -18,6 +18,11 @@ pub fn compose() -> bool {
     cfg!(feature = "screenshot") && std::env::var_os("MOTH_SCREENSHOT_COMPOSE").is_some()
 }
 
+/// With `MOTH_SCREENSHOT_TOAST` set, show a toast at startup.
+pub fn toast() -> bool {
+    cfg!(feature = "screenshot") && std::env::var_os("MOTH_SCREENSHOT_TOAST").is_some()
+}
+
 /// With `MOTH_SCREENSHOT_SENT` set, start in the Sent folder.
 pub fn sent() -> bool {
     cfg!(feature = "screenshot") && std::env::var_os("MOTH_SCREENSHOT_SENT").is_some()

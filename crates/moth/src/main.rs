@@ -122,6 +122,10 @@ struct Moth {
     sending: bool,
     main_window: window::Id,
     composers: BTreeMap<window::Id, Composer>,
+    /// A short confirmation at the bottom, and when it appeared.
+    toast: Option<(Toast, Instant)>,
+    /// The latest animation frame; only advances while something moves.
+    now: Instant,
     /// Addresses to complete in compose, best first.
     contacts: Vec<moth_core::model::Address>,
     /// The last deleted mail, for undo: account, Message-ID and folder.
@@ -206,6 +210,8 @@ enum Msg {
     DraftSaved(String, Result<(), String>),
     /// Take the nth address suggestion in this compose window.
     ComposerComplete(window::Id, usize),
+    /// An animation frame (only subscribed to while something moves).
+    Frame(Instant),
     /// Mark the selected mail unread, or read again.
     ToggleSeen,
     /// Bring the last deleted mail back from the bin.
@@ -251,6 +257,8 @@ impl Moth {
             remote_pending: Default::default(),
             last_delete: None,
             contacts: Vec::new(),
+            toast: None,
+            now: Instant::now(),
         };
 
         // A missing config is not an error: Moth shows demo mail until accounts
@@ -316,7 +324,6 @@ impl Moth {
             )
         });
         moth.syncing = config.accounts.len();
-        moth.status = Some("Syncing".into());
         (moth, Task::batch(std::iter::once(open).chain(tasks)))
     }
 
@@ -383,6 +390,84 @@ impl Moth {
             return self.update(Msg::Forward);
         }
         self.update(Msg::Reply)
+    }
+
+    fn show(&mut self, toast: Toast) {
+        self.toast = Some((toast, Instant::now()));
+    }
+
+    /// The toast, fading in and out, floating at the bottom of the window.
+    fn toast_view(&self) -> Option<Element<'_, Msg>> {
+        let (toast, since) = self.toast.as_ref()?;
+        let t = self.now.saturating_duration_since(*since).as_secs_f32();
+        let total = TOAST_TIME.as_secs_f32();
+        // Ease in over 0.18 s, hold, ease out over the last 0.45 s.
+        let alpha = (t / 0.18).min(1.0).min(((total - t) / 0.45).max(0.0));
+        let alpha = alpha * alpha * (3.0 - 2.0 * alpha);
+        let fade = move |c: iced::Color| iced::Color {
+            a: c.a * alpha,
+            ..c
+        };
+        let mut pill = row![
+            text(toast.text)
+                .size(13)
+                .font(style::text(Weight::Semibold))
+                .color(fade(style::text_color()))
+        ]
+        .spacing(10)
+        .align_y(Alignment::Center);
+        if let Some(hint) = toast.hint {
+            pill = pill.push(text(hint).size(12).color(fade(style::muted())));
+        }
+        let pill = container(pill)
+            .padding([9, 16])
+            .style(move |_theme: &Theme| container::Style {
+                background: Some(fade(style::palette().raised).into()),
+                border: iced::Border::default().rounded(18),
+                shadow: iced::Shadow {
+                    color: fade(iced::Color::from_rgba(0.0, 0.0, 0.0, 0.35)),
+                    offset: iced::Vector::new(0.0, 6.0),
+                    blur_radius: 18.0,
+                },
+                ..container::Style::default()
+            });
+        // Rises a few points as it appears.
+        let lift = 22.0 + 6.0 * alpha;
+        Some(
+            container(pill)
+                .width(Length::Fill)
+                .height(Length::Fill)
+                .align_x(Alignment::Center)
+                .align_y(Alignment::End)
+                .padding(iced::Padding::new(0.0).bottom(lift))
+                .into(),
+        )
+    }
+
+    /// A small accent dot that breathes while mail is syncing.
+    fn sync_pulse(&self) -> Element<'_, Msg> {
+        let alpha = if self.syncing > 0 {
+            let t = self
+                .now
+                .saturating_duration_since(START.with(|s| *s))
+                .as_secs_f32();
+            0.3 + 0.7 * (0.5 + 0.5 * (t * std::f32::consts::TAU / 1.6).sin())
+        } else {
+            0.0
+        };
+        let colour = iced::Color {
+            a: alpha,
+            ..style::accent()
+        };
+        container(space())
+            .width(6)
+            .height(6)
+            .style(move |_theme: &Theme| container::Style {
+                background: Some(colour.into()),
+                border: iced::Border::default().rounded(3),
+                ..container::Style::default()
+            })
+            .into()
     }
 
     fn is_draft(&self, id: MessageId) -> bool {
@@ -764,9 +849,24 @@ impl Moth {
                     iced::widget::operation::move_cursor_to_end(field),
                 ]);
             }
+            Msg::Frame(at) => {
+                self.now = at;
+                if self
+                    .toast
+                    .as_ref()
+                    .is_some_and(|(_, since)| at.duration_since(*since) >= TOAST_TIME)
+                {
+                    self.toast = None;
+                }
+            }
             Msg::ToggleSeen => {
                 if let Some(m) = self.selected() {
                     let (id, seen) = (m.id, m.seen);
+                    self.show(if seen {
+                        Toast::plain("Marked as unread")
+                    } else {
+                        Toast::plain("Marked as read")
+                    });
                     return self.change(id, Change::Seen(!seen));
                 }
             }
@@ -829,6 +929,7 @@ impl Moth {
             Msg::AttachmentSaved(result) => match result {
                 Ok(path) => {
                     self.status = None;
+                    self.show(Toast::plain("Saved to Downloads"));
                     links::open(&path.to_string_lossy());
                 }
                 Err(e) => self.status = Some(e),
@@ -864,6 +965,7 @@ impl Moth {
                 let source = c.source;
                 let close = window::close(id);
                 let Some(source) = source else { return close };
+                self.show(Toast::plain("Draft deleted"));
                 return Task::batch([close, self.discard_draft(source)]);
             }
             Msg::SearchStart => {
@@ -904,15 +1006,22 @@ impl Moth {
                 let id = message.id;
                 // Drafts are thrown away, not kept in the bin.
                 if message.folder == Folder::Drafts {
+                    self.show(Toast::plain("Draft deleted"));
                     return self.discard_draft(id);
                 }
                 let next = self.neighbour_after_removal();
+                let undoable = message.message_id.is_some();
                 if let Some(message_id) = &message.message_id {
                     self.last_delete =
                         Some((message.account.clone(), message_id.clone(), message.folder));
                 }
                 let task = self.change(id, Change::Delete);
                 self.selected = next;
+                self.show(if undoable {
+                    Toast::with_hint("Moved to bin", "z to undo")
+                } else {
+                    Toast::plain("Moved to bin")
+                });
                 return task;
             }
             Msg::Sent(results) => {
@@ -1020,6 +1129,10 @@ impl Moth {
                 };
                 match result {
                     Ok(copy_error) => {
+                        self.toast = Some((Toast::plain("Sent"), Instant::now()));
+                        let Some(c) = self.composers.get_mut(&id) else {
+                            return Task::none();
+                        };
                         c.done = true;
                         let account = c.draft.account.clone();
                         let source = c.source;
@@ -1091,7 +1204,7 @@ impl Moth {
                 if let Some(c) = self.composers.remove(&id)
                     && let Some(save) = self.save_draft(&c)
                 {
-                    self.status = Some("Saving draft".into());
+                    self.show(Toast::plain("Saved as draft"));
                     return save;
                 }
             }
@@ -1101,6 +1214,9 @@ impl Moth {
             Msg::WindowOpened(id) => {
                 let hide =
                     window::run(id, macos::hide_traffic_lights).map(Msg::TrafficLightsHidden);
+                if screenshot::toast() && id == self.main_window {
+                    self.show(Toast::with_hint("Moved to bin", "z to undo"));
+                }
                 if screenshot::sent() && id == self.main_window {
                     self.folder = Folder::Sent;
                     self.select_first();
@@ -1119,6 +1235,9 @@ impl Moth {
             }
             #[cfg(not(target_os = "macos"))]
             Msg::WindowOpened(id) => {
+                if screenshot::toast() && id == self.main_window {
+                    self.show(Toast::with_hint("Moved to bin", "z to undo"));
+                }
                 if screenshot::sent() && id == self.main_window {
                     self.folder = Folder::Sent;
                     self.select_first();
@@ -1230,7 +1349,15 @@ impl Moth {
             .iter()
             .map(|account| Subscription::run_with(Watched(account.clone()), watch))
             .collect();
+        // Frames only while something animates, so Moth idles otherwise.
+        let animating = self.toast.is_some() || self.syncing > 0;
+        let frames = if animating {
+            window::frames().map(Msg::Frame)
+        } else {
+            Subscription::none()
+        };
         Subscription::batch(push.into_iter().chain([
+            frames,
             event::listen_with(|event, status, id| match (event, status) {
                 (iced::Event::Keyboard(e), event::Status::Ignored) => Some(Msg::Key(id, e)),
                 // Text fields take Escape just to unfocus themselves; Moth
@@ -1268,12 +1395,15 @@ impl Moth {
         } else {
             row![self.sidebar(), reader].spacing(10).into()
         };
-        container(body)
+        let window = container(body)
             .padding([6, 10])
             .width(Length::Fill)
             .height(Length::Fill)
-            .style(style::window)
-            .into()
+            .style(style::window);
+        match self.toast_view() {
+            Some(toast) => iced::widget::stack![window, toast].into(),
+            None => window.into(),
+        }
     }
 
     fn sidebar(&self) -> Element<'_, Msg> {
@@ -1282,9 +1412,11 @@ impl Moth {
                 text(self.profile_name())
                     .size(20)
                     .font(style::display(Weight::Bold)),
+                self.sync_pulse(),
                 space::horizontal(),
                 icon_button(Icon::Compose, style::muted(), Msg::Compose),
             ]
+            .spacing(10)
             .height(TOP_BAR)
             .align_y(Alignment::Center)
             .padding([0, 4]),
@@ -1427,7 +1559,7 @@ impl Moth {
     fn profile_button(&self, i: usize) -> Element<'_, Msg> {
         let active = i == self.profile;
         let color = if active {
-            style::text_color()
+            style::accent()
         } else {
             style::faint()
         };
@@ -1435,23 +1567,37 @@ impl Moth {
             0 => Icon::All.view(16.0, color).into(),
             i => text(initial(&self.accounts[i - 1]))
                 .size(12)
+                .font(style::text(Weight::Bold))
                 .color(color)
                 .into(),
         };
+        // The active profile sits in a soft accent disc; the others are
+        // quiet outlines.
         button(
             container(label)
-                .center(24)
+                .center(26)
                 .style(move |_theme: &Theme| container::Style {
+                    background: active.then(|| {
+                        iced::Color {
+                            a: 0.16,
+                            ..style::accent()
+                        }
+                        .into()
+                    }),
                     border: iced::Border {
-                        color,
-                        width: if i == 0 { 0.0 } else { 1.2 },
-                        radius: 12.0.into(),
+                        color: if active || i == 0 {
+                            iced::Color::TRANSPARENT
+                        } else {
+                            style::faint()
+                        },
+                        width: 1.2,
+                        radius: 13.0.into(),
                     },
                     ..container::Style::default()
                 }),
         )
         .on_press(Msg::Profile(i))
-        .padding(3)
+        .padding(2)
         .style(style::ghost)
         .into()
     }
@@ -1503,7 +1649,14 @@ impl Moth {
         let Some(message) = self.selected() else {
             return container(column![
                 expand(),
-                container(text("No message selected").color(style::faint())).center(Length::Fill)
+                container(Icon::Moth.view(
+                    72.0,
+                    iced::Color {
+                        a: 0.35,
+                        ..style::faint()
+                    }
+                ))
+                .center(Length::Fill)
             ])
             .padding(10)
             .width(Length::Fill)
@@ -1619,6 +1772,34 @@ fn unique_path(dir: &std::path::Path, name: &str) -> std::path::PathBuf {
         .expect("some name is free")
 }
 
+/// How long a toast stays, fade included.
+const TOAST_TIME: Duration = Duration::from_millis(2600);
+
+thread_local! {
+    /// When the app started: the clock for the sync pulse.
+    static START: Instant = Instant::now();
+}
+
+/// A confirmation such as "Moved to bin", with an optional quiet hint.
+#[derive(Debug, Clone, Copy)]
+struct Toast {
+    text: &'static str,
+    hint: Option<&'static str>,
+}
+
+impl Toast {
+    fn plain(text: &'static str) -> Self {
+        Self { text, hint: None }
+    }
+
+    fn with_hint(text: &'static str, hint: &'static str) -> Self {
+        Self {
+            text,
+            hint: Some(hint),
+        }
+    }
+}
+
 /// How long a push connection idles before syncing anyway, which also picks
 /// up changes outside the inbox. Servers end IDLE after 29 minutes.
 const PUSH_TIMEOUT: Duration = Duration::from_secs(10 * 60);
@@ -1689,12 +1870,11 @@ fn message_view(message: &Message, subject_size: f32) -> Element<'_, Msg> {
                     one_line(text(&message.from.email).size(13).color(style::faint())),
                 ]
                 .spacing(8),
-                one_line(
-                    text(recipients_line(message))
-                        .size(12)
-                        .color(style::faint())
-                ),
             ]
+            .extend({
+                let line = recipients_line(message);
+                (!line.is_empty()).then(|| one_line(text(line).size(12).color(style::faint())))
+            })
             .spacing(2),
             text(format_date(message.date))
                 .size(13)
@@ -1942,6 +2122,8 @@ mod tests {
             remote_pending: Default::default(),
             last_delete: None,
             contacts: Vec::new(),
+            toast: None,
+            now: Instant::now(),
         };
         moth.reload();
         moth.select_first();

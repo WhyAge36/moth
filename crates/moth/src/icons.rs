@@ -17,6 +17,7 @@ pub enum Icon {
     All,
     Attach,
     Close,
+    Moth,
 }
 
 impl Icon {
@@ -34,6 +35,7 @@ impl Icon {
             Icon::All => include_bytes!("icons/all.svg"),
             Icon::Attach => include_bytes!("icons/attach.svg"),
             Icon::Close => include_bytes!("icons/close.svg"),
+            Icon::Moth => include_bytes!("icons/moth.svg"),
         }
     }
 
