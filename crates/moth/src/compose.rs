@@ -9,6 +9,7 @@ use iced::{Alignment, Element, Length, Size, window};
 use moth_core::model::{Address, MessageId, suggest};
 use moth_core::send::Draft;
 use moth_core::send::format_addresses;
+use moth_core::store::ServerRef;
 
 use crate::icons::Icon;
 
@@ -24,7 +25,7 @@ pub struct Composer {
     pub error: Option<String>,
     /// The saved draft this window was opened from, replaced on save and
     /// removed once sent.
-    pub source: Option<MessageId>,
+    pub source: Option<DraftSource>,
     /// The draft as it was when the window opened, to tell whether there is
     /// anything worth saving on close.
     initial: Draft,
@@ -32,6 +33,17 @@ pub struct Composer {
     pub done: bool,
     /// The address field being typed in, for completion.
     completing: Option<Recipients>,
+}
+
+/// The saved draft a compose window was opened from.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DraftSource {
+    /// Its row in the store, to tell whether it is open already.
+    pub id: MessageId,
+    /// Where it is on the server, resolved once when the window opened, so
+    /// saving or sending later replaces exactly that copy. `None` in demo
+    /// mode.
+    pub server: Option<ServerRef>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -148,6 +160,12 @@ impl Composer {
             body: self.body.text(),
             ..self.draft.clone()
         }
+    }
+
+    /// For a draft that came back after it could not be sent or saved: it
+    /// is unsaved as it is, so closing the window saves it again.
+    pub fn mark_unsaved(&mut self) {
+        self.initial = Draft::default();
     }
 
     /// The draft to save when the window closes, if it changed and has

@@ -20,7 +20,7 @@ use iced::widget::{
     Column, Space, button, column, container, mouse_area, operation, responsive, rich_text, row,
     rule, scrollable, space, span, text, text_input,
 };
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::time::{Duration, Instant};
 
 use iced::event;
@@ -34,7 +34,7 @@ use moth_core::send::{self, Attachment, Draft};
 use moth_core::store::Store;
 use moth_core::{Account, Config, sync};
 
-use compose::{Composer, Field};
+use compose::{Composer, DraftSource, Field};
 use icons::Icon;
 
 const SIDEBAR_WIDTH: f32 = 280.0;
@@ -103,7 +103,9 @@ struct Moth {
     store: Option<Store>,
     /// Shown under the folders: sync progress or the last error.
     status: Option<String>,
-    syncing: usize,
+    /// Accounts being synced right now. Per account, so one that hangs
+    /// cannot hold up the others.
+    syncing: BTreeSet<String>,
     messages: Vec<Message>,
     profile: usize,
     folder: Folder,
@@ -123,6 +125,9 @@ struct Moth {
     sending: bool,
     main_window: window::Id,
     composers: BTreeMap<window::Id, Composer>,
+    /// Compose windows closed while their mail was being sent, kept until
+    /// the send is done: a failed send must not lose the mail.
+    closed_sending: BTreeMap<window::Id, Composer>,
     /// When the open mail was opened, while its animation runs.
     opened_at: Option<Instant>,
     /// A short confirmation at the bottom, and when it appeared.
@@ -131,10 +136,30 @@ struct Moth {
     now: Instant,
     /// Addresses to complete in compose, best first.
     contacts: Vec<moth_core::model::Address>,
-    /// The last deleted mail, for undo: account, Message-ID and folder.
-    last_delete: Option<(String, String, Folder)>,
-    /// Accounts the server reported changes for while a sync was running.
-    remote_pending: std::collections::BTreeSet<String>,
+    /// The last deleted mail, for undo.
+    last_delete: Option<Deleted>,
+    /// Accounts to sync again once their running sync is done: the server
+    /// reported changes meanwhile, which that sync may have missed.
+    remote_pending: BTreeSet<String>,
+}
+
+/// What undo needs to find a deleted mail in the bin again.
+#[derive(Debug, Clone)]
+struct Deleted {
+    account: String,
+    message_id: String,
+    folder: Folder,
+    /// To tell copies with the same Message-ID apart.
+    subject: String,
+    date: i64,
+}
+
+/// A draft that could not be saved, to open again.
+#[derive(Debug, Clone)]
+struct SaveFailure {
+    error: String,
+    draft: Draft,
+    source: Option<DraftSource>,
 }
 
 /// Turns a stream of horizontal scroll events into at most one profile switch
@@ -210,7 +235,10 @@ enum Msg {
     FileDropped(window::Id, std::path::PathBuf),
     /// Close the compose window without saving, and delete its saved draft.
     DiscardDraft(window::Id),
-    DraftSaved(String, Result<(), String>),
+    /// A draft was saved to this account, or could not be and comes back.
+    DraftSaved(String, Result<(), Box<SaveFailure>>),
+    /// A draft was deleted on the server, or could not be.
+    DraftDiscarded(String, Result<(), String>),
     /// Take the nth address suggestion in this compose window.
     ComposerComplete(window::Id, usize),
     /// An animation frame (only subscribed to while something moves).
@@ -226,9 +254,10 @@ enum Msg {
     Link(String),
     /// The server says this account's mail changed, or it is time to look.
     Remote(String),
-    DraftLoaded(MessageId, Result<Draft, String>),
+    DraftLoaded(DraftSource, Result<Draft, String>),
     TrafficLightsHidden(usize),
-    Synced(String, Result<(), String>),
+    /// Ok carries a note on folders that were skipped, if any.
+    Synced(String, Result<Option<String>, String>),
     /// Result of sending a batch: per account, an error if it failed, and
     /// whether the batch contained deletes.
     Sent(Vec<(String, Option<String>, bool)>),
@@ -242,7 +271,7 @@ impl Moth {
             accounts: Vec::new(),
             store: None,
             status: None,
-            syncing: 0,
+            syncing: BTreeSet::new(),
             messages: Vec::new(),
             profile: 0,
             folder: Folder::Inbox,
@@ -257,6 +286,7 @@ impl Moth {
             sending: false,
             main_window,
             composers: BTreeMap::new(),
+            closed_sending: BTreeMap::new(),
             remote_pending: Default::default(),
             last_delete: None,
             contacts: Vec::new(),
@@ -320,14 +350,11 @@ impl Moth {
         moth.reload();
         moth.select_first();
 
-        let tasks = config.accounts.iter().map(|account| {
-            sync_task(
-                account.clone(),
-                config.settings.recent_days,
-                store_path.clone(),
-            )
-        });
-        moth.syncing = config.accounts.len();
+        let tasks: Vec<_> = config
+            .accounts
+            .iter()
+            .map(|account| moth.sync(&account.name))
+            .collect();
         (moth, Task::batch(std::iter::once(open).chain(tasks)))
     }
 
@@ -451,7 +478,7 @@ impl Moth {
     /// A small accent dot that breathes while mail is syncing.
     /// "Syncing", breathing softly next to the title while mail syncs.
     fn sync_pulse(&self) -> Element<'_, Msg> {
-        if self.syncing == 0 {
+        if self.syncing.is_empty() {
             return space().into();
         }
         let t = self
@@ -497,7 +524,11 @@ impl Moth {
     /// attachments, so it is loaded from the server.
     fn edit_draft(&mut self, id: MessageId) -> Task<Msg> {
         // Already open: nothing to do.
-        if self.composers.values().any(|c| c.source == Some(id)) {
+        if self
+            .composers
+            .values()
+            .any(|c| c.source.as_ref().is_some_and(|s| s.id == id))
+        {
             return Task::none();
         }
         let server = self
@@ -511,11 +542,18 @@ impl Moth {
         match (server, account) {
             (Some(target), Some(account)) => Task::perform(
                 async move {
-                    drafts::load(&account, &target)
+                    let draft = drafts::load(&account, &target)
                         .await
-                        .map_err(|e| format!("Could not open the draft: {e}"))
+                        .map_err(|e| format!("Could not open the draft: {e}"));
+                    (target, draft)
                 },
-                move |result| Msg::DraftLoaded(id, result),
+                move |(target, result)| {
+                    let source = DraftSource {
+                        id,
+                        server: Some(target),
+                    };
+                    Msg::DraftLoaded(source, result)
+                },
             ),
             // Demo mode: build it from what is stored locally.
             _ => {
@@ -534,40 +572,74 @@ impl Moth {
                     body: m.body.clone(),
                     ..Draft::default()
                 };
-                self.update(Msg::DraftLoaded(id, Ok(draft)))
+                let source = DraftSource { id, server: None };
+                self.update(Msg::DraftLoaded(source, Ok(draft)))
             }
         }
     }
 
-    /// Saves a closed composer's draft to the server, replacing the draft it
-    /// was opened from. `None` if there is nothing to save, or in demo mode.
-    fn save_draft(&self, composer: &Composer) -> Option<Task<Msg>> {
-        let draft = composer.unsaved()?;
+    /// Saves a draft to the server, replacing the copy it was opened from.
+    /// If that fails the draft comes back with [`Msg::DraftSaved`] to be
+    /// opened again. When `quitting` there is no window left for that, so it
+    /// is written to a local file instead. `None` in demo mode.
+    fn save_draft(
+        &self,
+        draft: Draft,
+        source: Option<DraftSource>,
+        quitting: bool,
+    ) -> Option<Task<Msg>> {
         let account = self
             .configs
             .iter()
             .find(|a| a.name == draft.account)?
             .clone();
-        let replaces = composer
-            .source
-            .and_then(|id| self.store.as_ref()?.locate(id).ok().flatten());
         let name = account.name.clone();
         Some(Task::perform(
             async move {
-                drafts::save(&account, &draft, replaces.as_ref())
-                    .await
-                    .map_err(|e| e.to_string())
+                let replaces = source.as_ref().and_then(|s| s.server.as_ref());
+                let Err(e) = drafts::save(&account, &draft, replaces).await else {
+                    return Ok(());
+                };
+                let error = e.to_string();
+                if quitting {
+                    // No window to open it in again.
+                    keep_locally(&account, &draft, &error);
+                    return Ok(());
+                }
+                Err(Box::new(SaveFailure {
+                    error,
+                    draft,
+                    source,
+                }))
             },
             move |result| Msg::DraftSaved(name.clone(), result),
         ))
     }
 
-    /// Deletes a saved draft locally at once and on the server.
+    /// Deletes a saved draft (selected in the list) locally at once and on
+    /// the server. A compose window that has it open keeps its text, which
+    /// is then saved as a new draft.
     fn discard_draft(&mut self, id: MessageId) -> Task<Msg> {
-        let target = self
+        let server = self
             .store
             .as_ref()
             .and_then(|s| s.locate(id).ok().flatten());
+        for c in self
+            .composers
+            .values_mut()
+            .chain(self.closed_sending.values_mut())
+        {
+            if c.source.as_ref().is_some_and(|s| s.id == id) {
+                c.source = None;
+            }
+        }
+        self.discard_source(DraftSource { id, server })
+    }
+
+    /// Deletes the saved draft a compose window was opened from, locally and
+    /// on the server where it was when the window opened.
+    fn discard_source(&mut self, source: DraftSource) -> Task<Msg> {
+        let id = source.id;
         if let Some(store) = &mut self.store {
             store.forget(id).ok();
         }
@@ -575,7 +647,7 @@ impl Moth {
             self.selected = self.neighbour_after_removal();
         }
         self.messages.retain(|m| m.id != id);
-        let Some(target) = target else {
+        let Some(target) = source.server else {
             return Task::none();
         };
         let Some(account) = self
@@ -593,8 +665,66 @@ impl Moth {
                     .await
                     .map_err(|e| e.to_string())
             },
-            move |result| Msg::DraftSaved(name.clone(), result),
+            move |result| Msg::DraftDiscarded(name.clone(), result),
         )
+    }
+
+    /// Opens a compose window again for mail that could not be sent or
+    /// saved, with the error shown, so nothing is lost.
+    fn reopen(&mut self, draft: Draft, source: Option<DraftSource>, error: String) -> Task<Msg> {
+        let (window, open) = self.open_composer_window(draft);
+        if let Some(c) = self.composers.get_mut(&window) {
+            c.source = source;
+            c.error = Some(error);
+            c.mark_unsaved();
+        }
+        open
+    }
+
+    /// A send finished. `closed` is the composer if its window was closed
+    /// while sending.
+    fn send_done(
+        &mut self,
+        id: window::Id,
+        closed: Option<Composer>,
+        result: Result<Option<String>, String>,
+    ) -> Task<Msg> {
+        match result {
+            Ok(copy_error) => {
+                self.toast = Some((Toast::plain("Sent"), Instant::now()));
+                let (account, source) = match (closed, self.composers.get_mut(&id)) {
+                    (Some(c), _) => (c.draft.account.clone(), c.source),
+                    (None, Some(c)) => {
+                        c.done = true;
+                        (c.draft.account.clone(), c.source.clone())
+                    }
+                    (None, None) => return Task::none(),
+                };
+                if let Some(e) = copy_error {
+                    self.status = Some(format!("Sent, but no copy saved to Sent: {e}"));
+                }
+                // Removing a sent draft syncs afterwards by itself.
+                let after = match source {
+                    Some(draft) => self.discard_source(draft),
+                    None => self.sync(&account),
+                };
+                Task::batch([window::close(id), after])
+            }
+            Err(e) => match closed {
+                // The window is gone: bring the mail back rather than lose it.
+                Some(c) => {
+                    self.status = Some(format!("Not sent: {e}"));
+                    self.reopen(c.draft(), c.source, e)
+                }
+                None => {
+                    if let Some(c) = self.composers.get_mut(&id) {
+                        c.sending = false;
+                        c.error = Some(e);
+                    }
+                    Task::none()
+                }
+            },
+        }
     }
 
     /// Fetches the attachments of a stored message, for forwarding. `None`
@@ -671,30 +801,44 @@ impl Moth {
 
     /// Applies a change locally (at once) and queues it for the server.
     fn change(&mut self, id: MessageId, change: Change) -> Task<Msg> {
-        let Some(index) = self.messages.iter().position(|m| m.id == id) else {
-            return Task::none();
+        self.try_change(id, change).unwrap_or_else(Task::none)
+    }
+
+    /// Like [`Moth::change`]; `None` if nothing changed (the reason, if
+    /// worth telling, is in the status line).
+    fn try_change(&mut self, id: MessageId, change: Change) -> Option<Task<Msg>> {
+        let index = self.messages.iter().position(|m| m.id == id)?;
+        let folder = self.messages[index].folder;
+        match change {
+            Change::Delete if folder == Folder::Trash => return None,
+            Change::Restore(_) if folder != Folder::Trash => return None,
+            _ => {}
+        }
+        // Find it on the server first: a change that cannot reach the
+        // server is not shown either. Mail just restored from the bin, for
+        // one, has no stored copy until the next sync brings it back.
+        let target = match self.store.as_ref().map(|store| store.locate(id)) {
+            None => None, // Demo mode: local only.
+            Some(Ok(Some(target))) => Some(target),
+            Some(Ok(None)) => {
+                self.status = Some("That mail is still being moved; try again in a moment".into());
+                return None;
+            }
+            Some(Err(e)) => {
+                self.status = Some(e.to_string());
+                return None;
+            }
         };
         let message = &mut self.messages[index];
         match change {
             Change::Seen(on) => message.seen = on,
             Change::Flagged(on) => message.flagged = on,
-            Change::Delete if message.folder == Folder::Trash => return Task::none(),
             Change::Delete => message.folder = Folder::Trash,
-            Change::Restore(_) if message.folder != Folder::Trash => return Task::none(),
             Change::Restore(folder) => message.folder = folder,
         }
 
-        // Demo mode: local only.
-        let Some(store) = &mut self.store else {
-            return Task::none();
-        };
-        let target = match store.locate(id) {
-            Ok(Some(target)) => target,
-            Ok(None) => return Task::none(),
-            Err(e) => {
-                self.status = Some(e.to_string());
-                return Task::none();
-            }
+        let (Some(store), Some(target)) = (&mut self.store, target) else {
+            return Some(Task::none());
         };
         let stored = match change {
             Change::Seen(on) => store.set_seen(id, on),
@@ -710,7 +854,7 @@ impl Moth {
             self.messages.remove(index);
         }
         self.outbox.push(Action { target, change });
-        self.send()
+        Some(self.send())
     }
 
     /// Sends the queued changes unless a batch is already on its way; changes
@@ -761,7 +905,12 @@ impl Moth {
         ) else {
             return Task::none();
         };
-        self.syncing += 1;
+        if !self.syncing.insert(account.name.clone()) {
+            // Already syncing: go again once that is done, as it may have
+            // missed whatever this sync was for.
+            self.remote_pending.insert(account.name.clone());
+            return Task::none();
+        }
         sync_task(account.clone(), self.recent_days, path.clone())
     }
 
@@ -848,11 +997,11 @@ impl Moth {
                 }
                 return self.open(id);
             }
-            Msg::DraftLoaded(id, result) => match result {
+            Msg::DraftLoaded(source, result) => match result {
                 Ok(draft) => {
                     let (window, open) = self.open_composer_window(draft);
                     if let Some(c) = self.composers.get_mut(&window) {
-                        c.source = Some(id);
+                        c.source = Some(source);
                     }
                     return open;
                 }
@@ -908,23 +1057,19 @@ impl Moth {
                 }
             }
             Msg::Undo => {
-                let Some((account, message_id, folder)) = self.last_delete.clone() else {
+                let Some(deleted) = self.last_delete.clone() else {
                     return Task::none();
                 };
-                // The mail is in the bin under a new UID once the sync after
-                // the delete has run.
-                let in_trash = self.messages.iter().find(|m| {
-                    m.account == account
-                        && m.folder == Folder::Trash
-                        && m.message_id.as_deref() == Some(message_id.as_str())
-                });
-                let Some(id) = in_trash.map(|m| m.id) else {
+                let Some(id) = self.in_trash(&deleted) else {
                     self.status = Some("Still moving it to the bin; undo in a moment".into());
                     return Task::none();
                 };
-                self.last_delete = None;
                 self.status = None;
-                let task = self.change(id, Change::Restore(folder));
+                let folder = deleted.folder;
+                let Some(task) = self.try_change(id, Change::Restore(folder)) else {
+                    return Task::none();
+                };
+                self.last_delete = None;
                 self.folder = if folder == Folder::Drafts {
                     Folder::Sent
                 } else {
@@ -980,15 +1125,23 @@ impl Moth {
                 }
                 links::open(&target);
             }
-            Msg::Remote(account) => {
-                // The running sync may have missed it: go again afterwards.
-                if self.syncing > 0 {
-                    self.remote_pending.insert(account);
-                } else {
-                    return self.sync(&account);
-                }
-            }
+            // A sync already running for the account goes again afterwards.
+            Msg::Remote(account) => return self.sync(&account),
             Msg::DraftSaved(account, result) => {
+                let sync = self.sync(&account);
+                let failure = match result {
+                    Ok(()) => {
+                        self.show(Toast::plain("Saved as draft"));
+                        return sync;
+                    }
+                    Err(failure) => *failure,
+                };
+                // Not saved: open it again so the text is not lost.
+                self.status = Some(format!("Drafts: {}", failure.error));
+                let error = format!("Could not save the draft: {}", failure.error);
+                return Task::batch([sync, self.reopen(failure.draft, failure.source, error)]);
+            }
+            Msg::DraftDiscarded(account, result) => {
                 if let Err(e) = result {
                     self.status = Some(format!("Drafts: {e}"));
                 }
@@ -999,11 +1152,11 @@ impl Moth {
                     return Task::none();
                 };
                 c.done = true;
-                let source = c.source;
+                let source = c.source.clone();
                 let close = window::close(id);
                 let Some(source) = source else { return close };
                 self.show(Toast::plain("Draft deleted"));
-                return Task::batch([close, self.discard_draft(source)]);
+                return Task::batch([close, self.discard_source(source)]);
             }
             Msg::SearchStart => {
                 self.search.get_or_insert_default();
@@ -1047,12 +1200,20 @@ impl Moth {
                     return self.discard_draft(id);
                 }
                 let next = self.neighbour_after_removal();
-                let undoable = message.message_id.is_some();
-                if let Some(message_id) = &message.message_id {
-                    self.last_delete =
-                        Some((message.account.clone(), message_id.clone(), message.folder));
-                }
-                let task = self.change(id, Change::Delete);
+                let deleted = message.message_id.as_ref().map(|message_id| Deleted {
+                    account: message.account.clone(),
+                    message_id: message_id.clone(),
+                    folder: message.folder,
+                    subject: message.subject.clone(),
+                    date: message.date,
+                });
+                let undoable = deleted.is_some();
+                let Some(task) = self.try_change(id, Change::Delete) else {
+                    return Task::none();
+                };
+                // Undo is for this delete only, even if this mail cannot be
+                // found again (no Message-ID).
+                self.last_delete = deleted;
                 self.selected = next;
                 self.show(if undoable {
                     Toast::with_hint("Moved to bin", "z to undo")
@@ -1137,6 +1298,11 @@ impl Moth {
                 if c.sending {
                     return Task::none();
                 }
+                // The button is off meanwhile, but Cmd+Enter is not.
+                if c.loading_attachments {
+                    c.error = Some("Wait until the attachments have loaded.".into());
+                    return Task::none();
+                }
                 let draft = c.draft();
                 let Some(account) = self.configs.iter().find(|a| a.name == draft.account) else {
                     c.error = Some("Demo mode: configure an account to send mail.".into());
@@ -1161,33 +1327,8 @@ impl Moth {
                 );
             }
             Msg::SendDone(id, result) => {
-                let Some(c) = self.composers.get_mut(&id) else {
-                    return Task::none();
-                };
-                match result {
-                    Ok(copy_error) => {
-                        self.toast = Some((Toast::plain("Sent"), Instant::now()));
-                        let Some(c) = self.composers.get_mut(&id) else {
-                            return Task::none();
-                        };
-                        c.done = true;
-                        let account = c.draft.account.clone();
-                        let source = c.source;
-                        if let Some(e) = copy_error {
-                            self.status = Some(format!("Sent, but no copy saved to Sent: {e}"));
-                        }
-                        // Removing a sent draft syncs afterwards by itself.
-                        let after = match source {
-                            Some(draft) => self.discard_draft(draft),
-                            None => self.sync(&account),
-                        };
-                        return Task::batch([window::close(id), after]);
-                    }
-                    Err(e) => {
-                        c.sending = false;
-                        c.error = Some(e);
-                    }
-                }
+                let closed = self.closed_sending.remove(&id);
+                return self.send_done(id, closed, result);
             }
             Msg::ComposerAttach(id) => {
                 return Task::perform(
@@ -1231,17 +1372,33 @@ impl Moth {
             }
             Msg::WindowClosed(id) => {
                 if id == self.main_window {
-                    // Save what is still being written before quitting.
-                    let saves: Vec<_> = std::mem::take(&mut self.composers)
+                    // Save what is still being written before quitting, and
+                    // mail still being sent: the send may not finish.
+                    let open = std::mem::take(&mut self.composers);
+                    let sending = std::mem::take(&mut self.closed_sending);
+                    let saves: Vec<_> = open
                         .into_values()
-                        .filter_map(|c| self.save_draft(&c))
+                        .chain(sending.into_values())
+                        .filter_map(|c| {
+                            let draft = if c.sending {
+                                Some(c.draft())
+                            } else {
+                                c.unsaved()
+                            };
+                            self.save_draft(draft?, c.source, true)
+                        })
                         .collect();
                     return Task::batch(saves).chain(iced::exit());
                 }
-                if let Some(c) = self.composers.remove(&id)
-                    && let Some(save) = self.save_draft(&c)
+                let Some(c) = self.composers.remove(&id) else {
+                    return Task::none();
+                };
+                if c.sending {
+                    // Keep it until the send is done, in case it fails.
+                    self.closed_sending.insert(id, c);
+                } else if let Some(draft) = c.unsaved()
+                    && let Some(save) = self.save_draft(draft, c.source, false)
                 {
-                    self.show(Toast::plain("Saved as draft"));
                     return save;
                 }
             }
@@ -1311,10 +1468,11 @@ impl Moth {
                 }
             }
             Msg::Synced(account, result) => {
-                self.syncing = self.syncing.saturating_sub(1);
+                self.syncing.remove(&account);
                 match result {
-                    Ok(()) => {
-                        if self.syncing == 0 {
+                    Ok(Some(note)) => self.status = Some(format!("{account}: {note}")),
+                    Ok(None) => {
+                        if self.syncing.is_empty() {
                             self.status = None;
                         }
                     }
@@ -1324,13 +1482,28 @@ impl Moth {
                 if self.selected.is_none() {
                     self.select_first();
                 }
-                if self.syncing == 0 && !self.remote_pending.is_empty() {
-                    let pending = std::mem::take(&mut self.remote_pending);
-                    return Task::batch(pending.iter().map(|a| self.sync(a)).collect::<Vec<_>>());
+                if self.remote_pending.remove(&account) {
+                    return self.sync(&account);
                 }
             }
         }
         Task::none()
+    }
+
+    /// The deleted mail in the bin, once the sync after the delete brought
+    /// it there under a new UID. Copies with the same Message-ID (a mail
+    /// sent to several of your addresses) are told apart by subject and
+    /// date.
+    fn in_trash(&self, deleted: &Deleted) -> Option<MessageId> {
+        self.messages
+            .iter()
+            .filter(|m| {
+                m.account == deleted.account
+                    && m.folder == Folder::Trash
+                    && m.message_id.as_deref() == Some(deleted.message_id.as_str())
+            })
+            .max_by_key(|m| (m.subject == deleted.subject, m.date == deleted.date))
+            .map(|m| m.id)
     }
 
     /// The message to select after the selected one leaves the list.
@@ -1399,7 +1572,8 @@ impl Moth {
             .map(|account| Subscription::run_with(Watched(account.clone()), watch))
             .collect();
         // Frames only while something animates, so Moth idles otherwise.
-        let animating = self.toast.is_some() || self.syncing > 0 || self.opened_at.is_some();
+        let animating =
+            self.toast.is_some() || !self.syncing.is_empty() || self.opened_at.is_some();
         let frames = if animating {
             window::frames().map(Msg::Frame)
         } else {
@@ -1936,13 +2110,29 @@ fn sync_task(account: Account, recent_days: u32, store_path: std::path::PathBuf)
     Task::perform(
         async move {
             let mut store = Store::open(&store_path).map_err(|e| e.to_string())?;
-            sync::sync_account(&account, &mut store, recent_days)
+            let reports = sync::sync_account(&account, &mut store, recent_days)
                 .await
-                .map(|_| ())
-                .map_err(|e| e.to_string())
+                .map_err(|e| e.to_string())?;
+            let skipped: Vec<String> = reports.into_iter().filter_map(|r| r.skipped).collect();
+            Ok((!skipped.is_empty()).then(|| skipped.join("; ")))
         },
         move |result| Msg::Synced(name.clone(), result),
     )
+}
+
+/// Last resort for a draft that could not be saved while quitting: a local
+/// file. There is no window left to say so, so it goes to the log.
+fn keep_locally(account: &Account, draft: &Draft, error: &str) {
+    let written = drafts::fallback_dir()
+        .map_err(|e| e.to_string())
+        .and_then(|dir| drafts::write_fallback(account, draft, &dir).map_err(|e| e.to_string()));
+    match written {
+        Ok(path) => eprintln!(
+            "moth: could not save a draft ({error}); kept it in {}",
+            path.display()
+        ),
+        Err(e) => eprintln!("moth: could not save a draft ({error}), nor keep it locally: {e}"),
+    }
 }
 
 fn message_view(message: &Message, subject_size: f32) -> Element<'_, Msg> {
@@ -2296,7 +2486,7 @@ mod tests {
             accounts: vec!["iCloud".into()],
             store: Some(store),
             status: None,
-            syncing: 0,
+            syncing: BTreeSet::new(),
             messages: Vec::new(),
             profile: 0,
             folder: Folder::Inbox,
@@ -2311,6 +2501,7 @@ mod tests {
             sending: false,
             main_window: window::Id::unique(),
             composers: BTreeMap::new(),
+            closed_sending: BTreeMap::new(),
             remote_pending: Default::default(),
             last_delete: None,
             contacts: Vec::new(),
@@ -2531,6 +2722,228 @@ mod tests {
         )]));
         assert_eq!(moth.status.as_deref(), Some("iCloud: boom"));
         assert!(!moth.sending);
+    }
+
+    /// Adds mail to a folder of the test store and reloads.
+    fn add_mail(moth: &mut Moth, role: Folder, mail: &[(u32, &str, &str, i64)]) {
+        use moth_core::model::Address;
+        use moth_core::store::NewMessage;
+
+        let store = moth.store.as_mut().unwrap();
+        let name = moth_core::store::role_name(role);
+        let folder = store.folder("iCloud", role, name, Some(1)).unwrap();
+        let mail: Vec<NewMessage> = mail
+            .iter()
+            .map(|&(uid, message_id, subject, date)| NewMessage {
+                uid,
+                message_id: Some(message_id.into()),
+                from: Address {
+                    name: None,
+                    email: "z@x.ch".into(),
+                },
+                subject: subject.into(),
+                date,
+                ..NewMessage::default()
+            })
+            .collect();
+        store.insert(folder, &mail).unwrap();
+        moth.reload();
+    }
+
+    fn id_of(moth: &Moth, subject: &str) -> MessageId {
+        moth.messages
+            .iter()
+            .find(|m| m.subject == subject)
+            .unwrap()
+            .id
+    }
+
+    #[test]
+    fn delete_right_after_undo_says_so_instead_of_pretending() {
+        let mut moth = moth_with_store();
+        add_mail(&mut moth, Folder::Trash, &[(9, "m1@x", "binned", 5)]);
+        moth.last_delete = Some(Deleted {
+            account: "iCloud".into(),
+            message_id: "m1@x".into(),
+            folder: Folder::Inbox,
+            subject: "binned".into(),
+            date: 5,
+        });
+        let _ = moth.update(Msg::Undo);
+        let id = id_of(&moth, "binned");
+        assert_eq!(moth.selected, Some(id));
+        assert!(moth.last_delete.is_none());
+        moth.toast = None;
+
+        // Its stored copy is gone until the next sync brings it back.
+        let _ = moth.update(Msg::Delete);
+        assert!(moth.toast.is_none(), "no \"Moved to bin\"");
+        assert!(
+            moth.status
+                .as_deref()
+                .unwrap()
+                .contains("still being moved")
+        );
+        let m = moth.messages.iter().find(|m| m.id == id).unwrap();
+        assert_eq!(m.folder, Folder::Inbox);
+        // The restore went out; no delete follows it.
+        assert!(moth.sending && moth.outbox.is_empty());
+    }
+
+    #[test]
+    fn undo_prefers_the_copy_that_matches() {
+        let mut moth = moth_with_store();
+        add_mail(
+            &mut moth,
+            Folder::Trash,
+            &[(1, "same@x", "other", 7), (2, "same@x", "mine", 5)],
+        );
+        let deleted = Deleted {
+            account: "iCloud".into(),
+            message_id: "same@x".into(),
+            folder: Folder::Inbox,
+            subject: "mine".into(),
+            date: 5,
+        };
+        assert_eq!(moth.in_trash(&deleted), Some(id_of(&moth, "mine")));
+    }
+
+    #[test]
+    fn every_delete_replaces_the_undo() {
+        let mut moth = moth_with_store();
+        moth.last_delete = Some(Deleted {
+            account: "iCloud".into(),
+            message_id: "old@x".into(),
+            folder: Folder::Inbox,
+            subject: "old".into(),
+            date: 1,
+        });
+        // The selected mail has no Message-ID: it cannot be undone, and
+        // neither can the older delete any more.
+        let _ = moth.update(Msg::Delete);
+        assert!(moth.last_delete.is_none());
+        assert!(moth.toast.is_some());
+    }
+
+    fn composer_with_mail() -> Composer {
+        let mut c = Composer::new(Draft::new("iCloud"));
+        c.edit(Field::To("zoe@example.ch".into()));
+        c.edit(Field::Subject("Climbing".into()));
+        c
+    }
+
+    #[test]
+    fn send_waits_for_attachments() {
+        let mut moth = moth_with_store();
+        let id = window::Id::unique();
+        let mut c = composer_with_mail();
+        c.loading_attachments = true;
+        moth.composers.insert(id, c);
+        let _ = moth.update(Msg::Send(id));
+        let c = &moth.composers[&id];
+        assert!(!c.sending);
+        assert!(c.error.as_deref().unwrap().contains("attachments"));
+    }
+
+    #[test]
+    fn mail_closed_while_sending_comes_back_if_sending_fails() {
+        let mut moth = moth_with_store();
+        let id = window::Id::unique();
+        let mut c = composer_with_mail();
+        c.sending = true;
+        moth.composers.insert(id, c);
+
+        let _ = moth.update(Msg::WindowClosed(id));
+        assert!(moth.composers.is_empty());
+        assert!(moth.closed_sending.contains_key(&id));
+
+        let _ = moth.update(Msg::SendDone(id, Err("boom".into())));
+        assert!(moth.closed_sending.is_empty());
+        let reopened = moth.composers.values().next().expect("reopened");
+        assert_eq!(reopened.draft.to, "zoe@example.ch");
+        assert_eq!(reopened.error.as_deref(), Some("boom"));
+        assert!(reopened.unsaved().is_some(), "closing it again saves it");
+    }
+
+    #[test]
+    fn mail_closed_while_sending_is_done_when_sent() {
+        let mut moth = moth_with_store();
+        let id = window::Id::unique();
+        let mut c = composer_with_mail();
+        c.sending = true;
+        moth.composers.insert(id, c);
+        let _ = moth.update(Msg::WindowClosed(id));
+        let _ = moth.update(Msg::SendDone(id, Ok(None)));
+        assert!(moth.closed_sending.is_empty() && moth.composers.is_empty());
+        assert_eq!(moth.toast.unwrap().0.text, "Sent");
+    }
+
+    #[test]
+    fn draft_toast_only_after_saving_and_failures_reopen() {
+        let mut moth = moth_with_store();
+        let _ = moth.update(Msg::DraftSaved(
+            "iCloud".into(),
+            Err(Box::new(SaveFailure {
+                error: "no network".into(),
+                draft: composer_with_mail().draft(),
+                source: None,
+            })),
+        ));
+        assert!(moth.toast.is_none());
+        let reopened = moth.composers.values().next().expect("reopened");
+        assert_eq!(reopened.draft.subject, "Climbing");
+        assert!(reopened.error.as_deref().unwrap().contains("no network"));
+        assert!(reopened.unsaved().is_some());
+
+        let _ = moth.update(Msg::DraftSaved("iCloud".into(), Ok(())));
+        assert_eq!(moth.toast.unwrap().0.text, "Saved as draft");
+    }
+
+    #[test]
+    fn deleting_an_open_draft_detaches_its_window() {
+        let mut moth = moth_with_store();
+        add_mail(&mut moth, Folder::Drafts, &[(3, "d@x", "draft", 50)]);
+        let id = id_of(&moth, "draft");
+        let server = moth.store.as_ref().unwrap().locate(id).unwrap();
+        assert_eq!(server.as_ref().unwrap().role, Folder::Drafts);
+        let window = window::Id::unique();
+        let mut c = composer_with_mail();
+        c.source = Some(DraftSource { id, server });
+        moth.composers.insert(window, c);
+
+        moth.selected = Some(id);
+        let _ = moth.update(Msg::Delete);
+        assert!(moth.composers[&window].source.is_none());
+        assert!(!moth.messages.iter().any(|m| m.id == id));
+    }
+
+    #[test]
+    fn syncing_is_tracked_per_account() {
+        let mut moth = moth_with_store();
+        let mut cyon = moth.configs[0].clone();
+        cyon.name = "cyon".into();
+        moth.configs.push(cyon);
+        moth.accounts.push("cyon".into());
+        moth.store_path = Some(std::env::temp_dir().join("moth-never-opened.db"));
+
+        let _ = moth.sync("iCloud");
+        // A push for the account being synced waits for that sync...
+        let _ = moth.update(Msg::Remote("iCloud".into()));
+        assert!(moth.remote_pending.contains("iCloud"));
+        // ...but does not hold up the others.
+        let _ = moth.update(Msg::Remote("cyon".into()));
+        assert!(moth.syncing.contains("cyon"));
+        assert!(!moth.remote_pending.contains("cyon"));
+
+        // Done: the pending one goes again at once.
+        let _ = moth.update(Msg::Synced("iCloud".into(), Ok(None)));
+        assert!(moth.syncing.contains("iCloud"));
+        assert!(moth.remote_pending.is_empty());
+
+        let note = "folder \"Trash\" could not be opened";
+        let _ = moth.update(Msg::Synced("cyon".into(), Ok(Some(note.into()))));
+        assert_eq!(moth.status.as_deref(), Some(&*format!("cyon: {note}")));
+        assert_eq!(moth.syncing.iter().collect::<Vec<_>>(), ["iCloud"]);
     }
 
     #[test]
