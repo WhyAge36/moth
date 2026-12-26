@@ -4,6 +4,7 @@
 pub mod actions;
 pub mod config;
 pub mod drafts;
+pub mod html;
 pub mod imap;
 pub mod model;
 pub mod push;

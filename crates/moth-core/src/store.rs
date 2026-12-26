@@ -8,9 +8,10 @@ use rusqlite::{Connection, OptionalExtension, params};
 
 use crate::model::{Address, Folder, Message, MessageId};
 
-/// Version 2 added To, Cc, Reply-To and attachment names. The store is a
-/// cache of the server, so older versions are simply rebuilt.
-const SCHEMA_VERSION: i64 = 2;
+/// Version 2 added To, Cc, Reply-To and attachment names; version 3 keeps
+/// HTML bodies as Markdown. The store is a cache of the server, so older
+/// versions are simply rebuilt.
+const SCHEMA_VERSION: i64 = 3;
 
 const SCHEMA: &str = "
 CREATE TABLE folders (

@@ -1438,11 +1438,15 @@ impl Moth {
     }
 
     fn main_view(&self) -> Element<'_, Msg> {
-        let reader = column![self.toolbar(), self.reader()].spacing(4);
+        let reader = column![
+            container(self.toolbar()).padding([0.0, SHADOW_ROOM - 4.0]),
+            self.reader()
+        ];
         let body: Element<'_, Msg> = if self.expanded {
             reader.into()
         } else {
-            row![self.sidebar(), reader].spacing(10).into()
+            // The reader's shadow margin is the gap to the sidebar.
+            row![self.sidebar(), reader].into()
         };
         let window = container(body)
             .padding([6, 10])
@@ -1725,7 +1729,7 @@ impl Moth {
             // Leave the next sheet peeking in at the bottom, so it is clear
             // there is more below.
             let peek = if others.is_empty() { 0.0 } else { 120.0 };
-            let min_height = (size.height - peek).max(0.0);
+            let min_height = (size.height - peek - SHADOW_ROOM).max(0.0);
 
             let body = container(message_view(message, 28.0))
                 .padding(iced::Padding::new(30.0).top(0).bottom(36))
@@ -1765,9 +1769,13 @@ impl Moth {
             };
             let rise = 14.0 * (1.0 - progress);
 
-            let mut sheets = column![main]
-                .spacing(14)
-                .padding(iced::Padding::new(0.0).top(rise).bottom(24));
+            // Room on every side, inside the scroll area, so the shadows
+            // are not clipped at its edges.
+            let mut sheets = column![main].spacing(16).padding(
+                iced::Padding::new(SHADOW_ROOM)
+                    .top(SHADOW_ROOM + rise)
+                    .bottom(SHADOW_ROOM * 2.0),
+            );
             if !others.is_empty() {
                 sheets = sheets.push(
                     container(
@@ -1848,6 +1856,9 @@ fn unique_path(dir: &std::path::Path, name: &str) -> std::path::PathBuf {
         .find(|p| !p.exists())
         .expect("some name is free")
 }
+
+/// Margin around the reader's sheets, for their shadows.
+const SHADOW_ROOM: f32 = 14.0;
 
 /// How long opening a mail animates.
 const OPEN_TIME: Duration = Duration::from_millis(320);
@@ -1991,8 +2002,12 @@ fn message_view(message: &Message, subject_size: f32) -> Element<'_, Msg> {
             .vertical_spacing(6),
         )
     };
-    page.push(body_view(&message.body, subject_size < 20.0))
-        .into()
+    page.push(body_view(
+        &message.body,
+        subject_size < 20.0,
+        &message.subject,
+    ))
+    .into()
 }
 
 /// "to Zoe, Luca and 3 more": who else got this mail, by first name.
@@ -2014,10 +2029,10 @@ fn recipients_line(message: &Message) -> String {
 /// The body as a letter: paragraphs, headings, quotes, lists and a quiet
 /// signature, with inline bold, italics and links. `compact` is for the
 /// sender's other mail below the open one.
-fn body_view(body: &str, compact: bool) -> Element<'static, Msg> {
+fn body_view(body: &str, compact: bool, subject: &str) -> Element<'static, Msg> {
     let size = if compact { 15.0 } else { 16.0 };
     let mut page = column![].spacing(if compact { 10 } else { 14 });
-    for block in letter::blocks(body) {
+    for block in letter::without_subject(letter::blocks(body), subject) {
         let element: Element<'static, Msg> = match block {
             letter::Block::Paragraph(text) => match letter::lone_link(&text) {
                 Some(letter::Lone::Url(label, target)) => {

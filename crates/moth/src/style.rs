@@ -156,10 +156,11 @@ pub fn sheet(lift: f32) -> impl Fn(&Theme) -> container::Style {
     move |_theme| container::Style {
         background: Some(palette().pane.into()),
         border: Border::default().rounded(RADIUS),
+        // All around, barely offset: the sheet floats rather than drops.
         shadow: iced::Shadow {
-            color: Color::from_rgba(0.0, 0.0, 0.0, 0.28 + 0.2 * lift),
-            offset: iced::Vector::new(0.0, 4.0 + 8.0 * lift),
-            blur_radius: 14.0 + 22.0 * lift,
+            color: Color::from_rgba(0.0, 0.0, 0.0, 0.35 + 0.25 * lift),
+            offset: iced::Vector::new(0.0, 2.0 * lift),
+            blur_radius: 12.0 + 18.0 * lift,
         },
         ..container::Style::default()
     }

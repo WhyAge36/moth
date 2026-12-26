@@ -68,6 +68,29 @@ pub fn blocks(body: &str) -> Vec<Block> {
     out
 }
 
+/// Newsletters repeat the subject as a heading near the top; the reader
+/// already shows it as the title.
+pub fn without_subject(mut blocks: Vec<Block>, subject: &str) -> Vec<Block> {
+    let norm = |s: &str| {
+        s.split_whitespace()
+            .collect::<Vec<_>>()
+            .join(" ")
+            .to_lowercase()
+    };
+    let subject = norm(subject);
+    if subject.is_empty() {
+        return blocks;
+    }
+    let repeat = blocks.iter().take(4).position(|b| {
+        matches!(b, Block::Heading(_) | Block::Paragraph(_))
+            && visible(b).is_some_and(|text| norm(&text) == subject)
+    });
+    if let Some(i) = repeat {
+        blocks.remove(i);
+    }
+    blocks
+}
+
 /// A block's text as shown, so repeats with different tracking links count
 /// as the same.
 fn visible(block: &Block) -> Option<String> {
@@ -102,7 +125,9 @@ fn promote_headings(blocks: &mut [Block]) {
             && text.chars().filter(|c| c.is_alphabetic()).count() >= 4
             && text.chars().count() <= 50
             && !text.contains('\n')
-            && !text.ends_with(['.', ',', ':', ';', '!', '?'])
+            && !text.ends_with(['.', ',', ';', '!', '?'])
+            // "Wann: 24.10., 13 Uhr" is a detail, not a title.
+            && !text.contains(':')
             && !text.contains("http")
             // Bylines and nav rows: "Von Redaktion • 24. Dez.", "A | B".
             && !text.contains(['\u{2022}', '|', '\u{00b7}'])
@@ -125,11 +150,19 @@ pub enum Lone {
 pub fn lone_link(text: &str) -> Option<Lone> {
     let runs = runs(text);
     match runs.as_slice() {
-        [only] => only
-            .link
-            .clone()
-            .filter(|t| !t.starts_with("mailto:"))
-            .map(|target| Lone::Url(only.text.clone(), target)),
+        [only] => {
+            let target = only.link.clone().filter(|t| !t.starts_with("mailto:"))?;
+            let label = only.text.trim();
+            // A URL shown as itself, or a real label (a button in HTML).
+            let url_like = !label.contains(' ') && (label.contains('/') || label.contains('.'));
+            if url_like {
+                Some(Lone::Url(label.to_owned(), target))
+            } else if label.chars().count() <= 48 {
+                Some(Lone::Action(label.to_owned(), target))
+            } else {
+                None
+            }
+        }
         [label, arrow]
             if label.link.is_none()
                 && arrow.text == "\u{2197}"
@@ -173,6 +206,22 @@ fn block(lines: &[&str]) -> Vec<Block> {
 
 fn single(lines: &[&str]) -> Option<Block> {
     let first = lines[0].trim();
+    // "Title" underlined with dashes or equals signs, as plain-text mail
+    // (Mailchimp's "** Title" among it) writes headings.
+    let underline = |l: &str| {
+        let l = l.trim();
+        l.len() >= 3 && (l.chars().all(|c| c == '-') || l.chars().all(|c| c == '='))
+    };
+    if lines.len() == 2 && underline(lines[1]) && !underline(first) {
+        let title = first.trim_start_matches('*').trim();
+        return Some(Block::Heading(title.to_owned()));
+    }
+    if lines.len() == 1
+        && let Some(title) = first.strip_prefix("** ")
+        && !title.contains("**")
+    {
+        return Some(Block::Heading(title.trim().to_owned()));
+    }
     if lines.iter().all(|l| l.trim_start().starts_with('>')) {
         let text: Vec<&str> = lines
             .iter()
@@ -294,6 +343,58 @@ fn clean(body: &str) -> String {
 /// arrow, and long bare URLs show only their site.
 pub fn runs(text: &str) -> Vec<Run> {
     let mut out: Vec<Run> = Vec::new();
+    for (link, piece) in markdown_links(text) {
+        match link {
+            Some(target) => out.push(Run {
+                text: piece.to_owned(),
+                link: Some(target.to_owned()),
+                ..Run::default()
+            }),
+            None => plain_runs(piece, &mut out),
+        }
+    }
+    out.retain(|r| !r.text.is_empty());
+    out
+}
+
+/// Splits out `[label](url)` links, as HTML mail is converted to.
+fn markdown_links(text: &str) -> Vec<(Option<&str>, &str)> {
+    let mut out = Vec::new();
+    let mut rest = text;
+    while let Some(open) = rest.find('[') {
+        let after = &rest[open + 1..];
+        let found = after.find("](").and_then(|close| {
+            let label = &after[..close];
+            let url_part = &after[close + 2..];
+            let end = url_part.find(')')?;
+            let url = &url_part[..end];
+            let ok = !label.is_empty()
+                && !label.contains('\n')
+                && !url.contains(char::is_whitespace)
+                && (url.starts_with("http") || url.starts_with("mailto:"));
+            ok.then_some((label, url, open + 1 + close + 2 + end + 1))
+        });
+        match found {
+            Some((label, url, used)) => {
+                if open > 0 {
+                    out.push((None, &rest[..open]));
+                }
+                out.push((Some(url), label));
+                rest = &rest[used..];
+            }
+            None => {
+                out.push((None, &rest[..open + 1]));
+                rest = &rest[open + 1..];
+            }
+        }
+    }
+    if !rest.is_empty() {
+        out.push((None, rest));
+    }
+    out
+}
+
+fn plain_runs(text: &str, out: &mut Vec<Run>) {
     for piece in links::split(text) {
         match piece {
             links::Piece::Link { text, target } => {
@@ -335,8 +436,6 @@ pub fn runs(text: &str) -> Vec<Run> {
             }
         }
     }
-    out.retain(|r| !r.text.is_empty());
-    out
 }
 
 /// `https://www.example.ch/very/long/path?x=1` shows as `example.ch/very/…`.
@@ -474,6 +573,53 @@ mod tests {
             Some(Lone::Url(..))
         ));
         assert!(lone_link("Write to zoe@example.ch").is_none());
+    }
+
+    #[test]
+    fn markdown_links_and_plain_text_headings() {
+        let r = runs("see [the map](https://maps.app/x) or [Zeitung](https://j.de/r/1).");
+        let shown: Vec<(&str, bool)> = r
+            .iter()
+            .map(|r| (r.text.as_str(), r.link.is_some()))
+            .collect();
+        assert_eq!(
+            shown,
+            [
+                ("see ", false),
+                ("the map", true),
+                (" or ", false),
+                ("Zeitung", true),
+                (".", false)
+            ]
+        );
+        assert!(matches!(
+            lone_link("[Zeitung-Abo verschenken](https://j.de/r/abc)"),
+            Some(Lone::Action(label, _)) if label == "Zeitung-Abo verschenken"
+        ));
+        let long = "An der letzten Mitglieder-Versammlung der TCS Schweiz haben wir beschlossen, dass es ein Projekt gibt.";
+        let body = format!(
+            "** Brainstorming Day Projekt Nova 2028\n------------------------------------\n\nWann: 24.10.2026, 13:00 Uhr\n\n{long}"
+        );
+        assert_eq!(
+            blocks(&body),
+            [
+                Block::Heading("Brainstorming Day Projekt Nova 2028".into()),
+                Block::Paragraph("Wann: 24.10.2026, 13:00 Uhr".into()),
+                Block::Paragraph(long.into()),
+            ]
+        );
+    }
+
+    #[test]
+    fn subject_repeat_is_dropped() {
+        let blocks = blocks("Hoi\n\n# [Schöne  Weihnachten](https://j.de/1)\n\nText");
+        assert_eq!(
+            without_subject(blocks, "Schöne Weihnachten"),
+            [
+                Block::Paragraph("Hoi".into()),
+                Block::Paragraph("Text".into())
+            ]
+        );
     }
 
     #[test]

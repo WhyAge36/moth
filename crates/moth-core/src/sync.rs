@@ -223,12 +223,29 @@ fn to_new_message(fetch: &async_imap::types::Fetch) -> Option<NewMessage> {
         date,
         seen,
         flagged,
-        body: parsed
-            .as_ref()
-            .and_then(|m| m.body_text(0))
-            .map(|b| b.trim().to_owned())
-            .unwrap_or_default(),
+        body: parsed.as_ref().map(body).unwrap_or_default(),
     })
+}
+
+/// The body as the reader shows it: the HTML part turned into light
+/// Markdown when there is one (it keeps headings, emphasis and links that
+/// the text part loses), else the text part.
+fn body(message: &mail_parser::Message<'_>) -> String {
+    let html = message
+        .html_body()
+        .next()
+        .filter(|part| matches!(part.kind(), mail_parser::PartKind::Html))
+        .and_then(|part| part.text().map(|t| t.into_owned()));
+    if let Some(html) = html {
+        let markdown = crate::html::to_markdown(&html);
+        if !markdown.trim().is_empty() {
+            return markdown;
+        }
+    }
+    message
+        .body_text(0)
+        .map(|b| b.trim().to_owned())
+        .unwrap_or_default()
 }
 
 fn addresses(list: Option<mail_parser::AddressList<'_>>) -> Vec<Address> {

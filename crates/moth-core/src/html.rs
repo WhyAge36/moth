@@ -1,0 +1,437 @@
+//! HTML mail to the light Markdown the reader shows: headings, paragraphs,
+//! bold, italics, lists, quotes and `[label](url)` links. Everything that is
+//! only presentation goes: styles, scripts, layout tables (they become plain
+//! line breaks), images and tracking pixels, and the hidden preview text
+//! newsletters put at the top.
+
+use html5gum::{Token, Tokenizer};
+
+pub fn to_markdown(html: &str) -> String {
+    let mut out = Writer::default();
+    // Open elements, to match end tags and know what is hidden.
+    let mut open: Vec<Open> = Vec::new();
+    let mut list: Vec<Option<u32>> = Vec::new();
+
+    for token in Tokenizer::new(html).flatten() {
+        match token {
+            Token::StartTag(tag) => {
+                let name = String::from_utf8_lossy(&tag.name).to_ascii_lowercase();
+                let attr = |key: &str| {
+                    tag.attributes
+                        .get(key.as_bytes())
+                        .map(|v| String::from_utf8_lossy(&v.value).into_owned())
+                };
+                let hidden = open.last().is_some_and(|o| o.hidden)
+                    || matches!(
+                        name.as_str(),
+                        "script" | "style" | "head" | "title" | "template"
+                    )
+                    || attr("style").is_some_and(|s| hides(&s))
+                    || attr("hidden").is_some()
+                    || attr("aria-hidden").is_some_and(|v| v == "true") && name != "a";
+                let void = tag.self_closing
+                    || matches!(
+                        name.as_str(),
+                        "br" | "img" | "hr" | "meta" | "link" | "input" | "col" | "area" | "wbr"
+                    );
+                if !hidden {
+                    match name.as_str() {
+                        "br" => out.line_break(),
+                        "hr" => out.block("---"),
+                        "p" | "div" | "table" | "section"
+                            if open.iter().any(|o| o.name == "li") => {}
+                        "p" | "div" | "table" | "section" | "article" | "header" | "footer"
+                        | "center" | "main" | "address" | "figure" => out.paragraph(),
+                        "tr" | "dt" | "dd" => out.line(),
+                        "td" | "th" => out.cell(),
+                        // In a list (a table of contents) a heading is bold
+                        // item text; elsewhere a heading of its own.
+                        "h1" | "h2" | "h3" | "h4" | "h5" | "h6"
+                            if open.iter().any(|o| o.name == "li") =>
+                        {
+                            out.mark("**")
+                        }
+                        "h1" | "h2" | "h3" | "h4" | "h5" | "h6" => {
+                            out.paragraph();
+                            out.text_raw("# ");
+                        }
+                        "ul" => {
+                            out.paragraph();
+                            list.push(None);
+                        }
+                        "ol" => {
+                            out.paragraph();
+                            list.push(Some(0));
+                        }
+                        "li" => {
+                            out.line();
+                            let marker = match list.last_mut() {
+                                Some(Some(n)) => {
+                                    *n += 1;
+                                    format!("{n}. ")
+                                }
+                                _ => "- ".to_owned(),
+                            };
+                            out.text_raw(&marker);
+                        }
+                        "blockquote" => {
+                            out.paragraph();
+                            out.push();
+                        }
+                        "a" => out.push(),
+                        "b" | "strong" => out.mark("**"),
+                        "i" | "em" => out.mark("*"),
+                        _ => {}
+                    }
+                }
+                if !void {
+                    open.push(Open {
+                        href: (name == "a").then(|| attr("href")).flatten(),
+                        in_list: open.iter().any(|o| o.name == "li"),
+                        name,
+                        hidden,
+                    });
+                }
+            }
+            Token::EndTag(tag) => {
+                let name = String::from_utf8_lossy(&tag.name).to_ascii_lowercase();
+                // Close up to the matching element; stray end tags are ignored.
+                let Some(at) = open.iter().rposition(|o| o.name == name) else {
+                    continue;
+                };
+                for element in open.drain(at..).rev().collect::<Vec<_>>() {
+                    if !element.hidden {
+                        out.close(&element, &mut list);
+                    }
+                }
+            }
+            Token::String(text) if !open.last().is_some_and(|o| o.hidden) => {
+                out.text(&String::from_utf8_lossy(&text.value));
+            }
+            _ => {}
+        }
+    }
+    out.finish()
+}
+
+struct Open {
+    name: String,
+    hidden: bool,
+    href: Option<String>,
+    /// Inside a list item: headings there are bold text.
+    in_list: bool,
+}
+
+/// Inline styles that keep an element from being seen.
+fn hides(style: &str) -> bool {
+    let style: String = style
+        .to_ascii_lowercase()
+        .chars()
+        .filter(|c| !c.is_whitespace())
+        .collect();
+    [
+        "display:none",
+        "visibility:hidden",
+        "mso-hide:all",
+        "max-height:0",
+        "font-size:0",
+        "opacity:0",
+    ]
+    .iter()
+    .any(|rule| {
+        style.split(';').any(|decl| {
+            decl.trim_end_matches("!important") == *rule || decl.starts_with(&format!("{rule}px"))
+        })
+    })
+}
+
+/// Builds the Markdown. Text goes into the innermost buffer; links and
+/// quotes get a buffer of their own so they can be wrapped when they close.
+#[derive(Default)]
+struct Writer {
+    done: String,
+    stack: Vec<String>,
+    /// Emphasis markers waiting for text, so empty `<b></b>` leaves nothing.
+    pending: Vec<&'static str>,
+    /// Markers written, to close them in order.
+    written: Vec<&'static str>,
+}
+
+impl Writer {
+    fn buf(&mut self) -> &mut String {
+        self.stack.last_mut().unwrap_or(&mut self.done)
+    }
+
+    fn text(&mut self, text: &str) {
+        let mut collapsed = String::with_capacity(text.len());
+        let mut space = false;
+        for c in text.chars() {
+            if c.is_whitespace() && c != '\u{a0}' {
+                space = true;
+            } else {
+                if space {
+                    collapsed.push(' ');
+                }
+                space = false;
+                collapsed.push(c);
+            }
+        }
+        if space {
+            collapsed.push(' ');
+        }
+        if collapsed.trim().is_empty() {
+            // Whitespace between words, not at a line start.
+            let buf = self.buf();
+            if !collapsed.is_empty() && !buf.is_empty() && !buf.ends_with([' ', '\n']) {
+                buf.push(' ');
+            }
+            return;
+        }
+        let at_line_start = self.buf().is_empty() || self.buf().ends_with('\n');
+        let text = if at_line_start {
+            collapsed.trim_start()
+        } else {
+            collapsed.as_str()
+        };
+        // Leading space goes before any opening marker: "a **b**", not "a** b**".
+        let (lead, rest) = match text.strip_prefix(' ') {
+            Some(rest) => (" ", rest),
+            None => ("", text),
+        };
+        let pending = std::mem::take(&mut self.pending);
+        let buf = self.buf();
+        if !lead.is_empty() && !buf.ends_with(' ') {
+            buf.push(' ');
+        }
+        for marker in &pending {
+            buf.push_str(marker);
+        }
+        buf.push_str(rest);
+        self.written.extend(pending);
+    }
+
+    fn text_raw(&mut self, text: &str) {
+        self.buf().push_str(text);
+    }
+
+    fn mark(&mut self, marker: &'static str) {
+        self.pending.push(marker);
+    }
+
+    fn close_mark(&mut self, marker: &'static str) {
+        if let Some(i) = self.pending.iter().rposition(|m| *m == marker) {
+            self.pending.remove(i);
+            return;
+        }
+        if let Some(i) = self.written.iter().rposition(|m| *m == marker) {
+            self.written.remove(i);
+            // Trailing space (also no-break space) goes after the closing
+            // marker: "**bold** next", not "**bold **next".
+            let buf = self.buf();
+            let kept = buf.trim_end_matches([' ', '\u{a0}']).len();
+            let trailing = buf.len() > kept;
+            buf.truncate(kept);
+            if buf.ends_with(marker) && buf.len() >= marker.len() {
+                // Nothing but space was emphasised.
+                buf.truncate(buf.len() - marker.len());
+            } else {
+                buf.push_str(marker);
+            }
+            if trailing {
+                buf.push(' ');
+            }
+        }
+    }
+
+    fn push(&mut self) {
+        self.stack.push(String::new());
+    }
+
+    fn pop(&mut self) -> String {
+        self.stack.pop().unwrap_or_default()
+    }
+
+    fn line_break(&mut self) {
+        let buf = self.buf();
+        while buf.ends_with(' ') {
+            buf.pop();
+        }
+        buf.push('\n');
+    }
+
+    /// Start a new line unless at one.
+    fn line(&mut self) {
+        let buf = self.buf();
+        while buf.ends_with(' ') {
+            buf.pop();
+        }
+        if !buf.is_empty() && !buf.ends_with('\n') {
+            buf.push('\n');
+        }
+    }
+
+    /// Start a new paragraph unless at one.
+    fn paragraph(&mut self) {
+        self.line();
+        let buf = self.buf();
+        if !buf.is_empty() && !buf.ends_with("\n\n") {
+            buf.push('\n');
+        }
+    }
+
+    /// Table cells: layout tables put whole sections in cells, data tables
+    /// short values. A line break serves both well enough.
+    fn cell(&mut self) {
+        self.line();
+    }
+
+    fn block(&mut self, text: &str) {
+        self.paragraph();
+        self.text_raw(text);
+        self.paragraph();
+    }
+
+    fn close(&mut self, element: &Open, list: &mut Vec<Option<u32>>) {
+        match element.name.as_str() {
+            "h1" | "h2" | "h3" | "h4" | "h5" | "h6" if element.in_list => self.close_mark("**"),
+            // Block elements inside a list item must not break it up.
+            "p" | "div" | "table" | "section" if element.in_list => {}
+            "p" | "div" | "table" | "section" | "article" | "header" | "footer" | "center"
+            | "main" | "address" | "figure" | "h1" | "h2" | "h3" | "h4" | "h5" | "h6" => {
+                self.paragraph()
+            }
+            "tr" | "li" | "dt" | "dd" => self.line(),
+            "ul" | "ol" => {
+                list.pop();
+                self.paragraph();
+            }
+            "b" | "strong" => self.close_mark("**"),
+            "i" | "em" => self.close_mark("*"),
+            "blockquote" => {
+                let inner = self.pop();
+                let quoted: Vec<String> = inner
+                    .trim()
+                    .lines()
+                    .map(|l| {
+                        if l.is_empty() {
+                            ">".into()
+                        } else {
+                            format!("> {l}")
+                        }
+                    })
+                    .collect();
+                if !quoted.is_empty() {
+                    self.paragraph();
+                    self.text_raw(&quoted.join("\n"));
+                    self.paragraph();
+                }
+            }
+            "a" => {
+                let label = self.pop();
+                let label = label.split_whitespace().collect::<Vec<_>>().join(" ");
+                let label = label.replace("**", "").replace('*', "");
+                let Some(href) = element.href.as_deref().map(str::trim) else {
+                    self.text(&label);
+                    return;
+                };
+                // A link without text is a picture: leave it out.
+                if label.is_empty() {
+                    return;
+                }
+                let plain = href
+                    .strip_prefix("mailto:")
+                    .is_some_and(|address| address.eq_ignore_ascii_case(&label))
+                    || href.trim_end_matches('/') == label.trim_end_matches('/');
+                if plain || !(href.starts_with("http") || href.starts_with("mailto:")) {
+                    self.text(&label);
+                } else {
+                    let buf = self.buf();
+                    if !buf.is_empty() && !buf.ends_with([' ', '\n', '(']) {
+                        buf.push(' ');
+                    }
+                    buf.push_str(&format!("[{}]({href})", label.replace(']', ")")));
+                }
+            }
+            _ => {}
+        }
+    }
+
+    fn finish(mut self) -> String {
+        while let Some(inner) = self.stack.pop() {
+            self.done.push_str(&inner);
+        }
+        let mut out = String::new();
+        let mut blank = 0;
+        for line in self.done.lines() {
+            let line = line.trim_end();
+            if line.trim().is_empty() {
+                blank += 1;
+                continue;
+            }
+            if !out.is_empty() {
+                out.push_str(if blank > 0 { "\n\n" } else { "\n" });
+            }
+            blank = 0;
+            out.push_str(line.trim_start());
+        }
+        out
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::to_markdown;
+
+    #[test]
+    fn structure_and_inline_formatting() {
+        let html = r#"<html><head><style>p { color: red }</style><title>x</title></head><body>
+            <div style="display:none;max-height:0">Preview text you never see</div>
+            <h2>Brainstorming Day</h2>
+            <p>Hallo <b>Zoe</b>, see <a href="https://x.ch/r/1?a=b">the  map</a>.</p>
+            <p>Line one<br>Line two</p>
+            <ul><li>first</li><li><em>second</em></li></ul>
+            <ol><li>one</li><li>two</li></ol>
+            <a href="https://x.ch/banner"><img src="b.png"></a>
+            <blockquote>quoted<br>text</blockquote>
+            <p>Mail <a href="mailto:zoe@example.ch">zoe@example.ch</a></p>
+            <img src="https://track.er/pixel.gif" width="1" height="1">
+        </body></html>"#;
+        assert_eq!(
+            to_markdown(html),
+            "# Brainstorming Day\n\n\
+             Hallo **Zoe**, see [the map](https://x.ch/r/1?a=b).\n\n\
+             Line one\nLine two\n\n\
+             - first\n- *second*\n\n\
+             1. one\n2. two\n\n\
+             > quoted\n> text\n\n\
+             Mail zoe@example.ch"
+        );
+    }
+
+    #[test]
+    fn layout_tables_become_lines_and_entities_decode() {
+        let html = "<table><tr><td>Wann:&nbsp;24.10.</td><td>13:00&nbsp;Uhr</td></tr>\
+                    <tr><td>Wo: Biel &amp; Umgebung</td></tr></table>";
+        assert_eq!(
+            to_markdown(html),
+            "Wann:\u{a0}24.10.\n13:00\u{a0}Uhr\nWo: Biel & Umgebung"
+        );
+    }
+
+    #[test]
+    fn headings_in_lists_stay_in_the_item() {
+        let html = "<p>In diesem Newsletter:</p><ul><li><h3>Wahlplattformen</h3></li>\
+                    <li><p><h3>Bildungstag</h3></p></li></ul>";
+        assert_eq!(
+            to_markdown(html),
+            "In diesem Newsletter:\n\n- **Wahlplattformen**\n- **Bildungstag**"
+        );
+    }
+
+    #[test]
+    fn empty_emphasis_leaves_nothing() {
+        assert_eq!(to_markdown("<p>a<b> </b>b <strong></strong>c</p>"), "a b c");
+        assert_eq!(to_markdown("<p>a <b>bold </b>end</p>"), "a **bold** end");
+        assert_eq!(to_markdown("<li><b>Wahl&nbsp;</b></li>"), "- **Wahl**");
+    }
+}
