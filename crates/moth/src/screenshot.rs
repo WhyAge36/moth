@@ -49,6 +49,11 @@ pub fn complete() -> Option<String> {
         .map(str::to_owned)
 }
 
+/// `MOTH_SCREENSHOT_COMPOSE=ask`: a written mail whose × asks to save or discard.
+pub fn ask() -> bool {
+    compose() && std::env::var("MOTH_SCREENSHOT_COMPOSE").is_ok_and(|v| v == "ask")
+}
+
 pub fn forward() -> bool {
     compose() && std::env::var("MOTH_SCREENSHOT_COMPOSE").is_ok_and(|v| v == "forward")
 }

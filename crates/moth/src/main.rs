@@ -177,8 +177,10 @@ struct ViewState {
     last_open: Option<Instant>,
     /// Since when a sync has been running without a pause.
     syncing_since: Option<Instant>,
-    /// Compose windows whose discard button was pressed once, and when.
-    discard_armed: HashMap<window::Id, Instant>,
+    /// The sender's other mail under the pointer, lifted a little.
+    hovered_sheet: Option<MessageId>,
+    /// Compose windows asking whether to save or discard.
+    asking: std::collections::HashSet<window::Id>,
     /// The list row under the pointer, so its faded edge matches.
     hovered: Option<MessageId>,
     /// How far the mail list is scrolled, and how tall it shows, once known.
@@ -286,9 +288,13 @@ enum Msg {
     DraftSaved(String, Result<(), Box<SaveFailure>>),
     /// A draft was deleted on the server, or could not be.
     DraftDiscarded(String, Result<(), String>),
-    /// The discard button: discards at once when nothing would be lost,
-    /// else on a second press.
-    DiscardPressed(window::Id),
+    /// The pointer is over one of the sender's other mails (or left it).
+    HoverSheet(Option<MessageId>),
+    /// The compose window's ×: closes at once when nothing would be lost,
+    /// else asks to save or discard (pressed again, it stops asking).
+    CloseRequested(window::Id),
+    /// Close the compose window and keep what was written as a draft.
+    CloseSave(window::Id),
     /// Take the nth address suggestion in this compose window.
     ComposerComplete(window::Id, usize),
     /// An animation frame (only subscribed to while something moves).
@@ -462,6 +468,14 @@ impl Moth {
 
     /// Opens the compose window that screenshot mode asked for.
     fn screenshot_compose(&mut self) -> Task<Msg> {
+        if screenshot::ask() {
+            let (id, open) = self.open_composer_window(Draft::new(&self.compose_account()));
+            if let Some(c) = self.composers.get_mut(&id) {
+                c.edit(compose::Field::Subject("Climbing on Saturday?".into()));
+            }
+            self.view.asking.insert(id);
+            return open;
+        }
         if let Some(typed) = screenshot::complete() {
             let (id, open) = self.open_composer_window(Draft::new(&self.compose_account()));
             if let Some(c) = self.composers.get_mut(&id) {
@@ -1012,6 +1026,10 @@ impl Moth {
     fn update(&mut self, msg: Msg) -> Task<Msg> {
         let before = self.selected;
         let task = self.handle(msg);
+        if self.selected != before {
+            // The clicked sheet moved away; the pointer never "left" it.
+            self.view.hovered_sheet = None;
+        }
         if self.selected != before && self.selected.is_some() {
             // Stepping through the list quickly (holding j) does not bob.
             let now = Instant::now();
@@ -1128,16 +1146,23 @@ impl Moth {
                     iced::widget::operation::move_cursor_to_end(field),
                 ]);
             }
-            Msg::DiscardPressed(id) => {
+            Msg::CloseRequested(id) => {
                 let Some(c) = self.composers.get(&id) else {
                     return Task::none();
                 };
-                let nothing_to_lose = c.unsaved().is_none() && c.source.is_none();
-                if nothing_to_lose || self.discard_armed(id) {
-                    self.view.discard_armed.remove(&id);
-                    return self.update(Msg::DiscardDraft(id));
+                if self.view.asking.remove(&id) {
+                    return Task::none();
                 }
-                self.view.discard_armed.insert(id, Instant::now());
+                // Nothing new written: just close (an opened draft stays).
+                if c.unsaved().is_none() {
+                    return window::close(id);
+                }
+                self.view.asking.insert(id);
+            }
+            Msg::CloseSave(id) => {
+                self.view.asking.remove(&id);
+                // Closing saves what changed.
+                return window::close(id);
             }
             Msg::ListScrolled(viewport) => {
                 self.view.list_offset = viewport.absolute_offset().y;
@@ -1148,6 +1173,7 @@ impl Moth {
                     return self.reveal_selection();
                 }
             }
+            Msg::HoverSheet(id) => self.view.hovered_sheet = id,
             Msg::HoverRow(id, inside) => {
                 if inside {
                     self.view.hovered = Some(id);
@@ -1157,9 +1183,6 @@ impl Moth {
             }
             Msg::Frame(at) => {
                 self.now = at;
-                self.view
-                    .discard_armed
-                    .retain(|_, armed| at.saturating_duration_since(*armed) < DISCARD_CONFIRM);
                 if self.syncing.is_empty() {
                     self.view.syncing_since = None;
                 } else {
@@ -1286,9 +1309,13 @@ impl Moth {
                     return Task::none();
                 };
                 c.done = true;
+                self.view.asking.remove(&id);
                 let source = c.source.clone();
                 let close = window::close(id);
-                let Some(source) = source else { return close };
+                let Some(source) = source else {
+                    self.show(Toast::plain("Discarded"));
+                    return close;
+                };
                 self.show(Toast::plain("Draft deleted"));
                 return Task::batch([close, self.discard_source(source)]);
             }
@@ -1505,6 +1532,7 @@ impl Moth {
                 }
             }
             Msg::WindowClosed(id) => {
+                self.view.asking.remove(&id);
                 if id == self.main_window {
                     // Save what is still being written before quitting, and
                     // mail still being sent: the send may not finish.
@@ -1703,10 +1731,8 @@ impl Moth {
             .map(|account| Subscription::run_with(Watched(account.clone()), watch))
             .collect();
         // Frames only while something animates, so Moth idles otherwise.
-        let animating = self.toast.is_some()
-            || !self.syncing.is_empty()
-            || self.opened_at.is_some()
-            || !self.view.discard_armed.is_empty();
+        let animating =
+            self.toast.is_some() || !self.syncing.is_empty() || self.opened_at.is_some();
         let frames = if animating {
             window::frames().map(Msg::Frame)
         } else {
@@ -1758,19 +1784,11 @@ impl Moth {
         }
     }
 
-    /// Discard was pressed in this compose window moments ago.
-    fn discard_armed(&self, id: window::Id) -> bool {
-        self.view
-            .discard_armed
-            .get(&id)
-            .is_some_and(|at| self.clock().saturating_duration_since(*at) < DISCARD_CONFIRM)
-    }
-
     fn view(&self, id: window::Id) -> Element<'_, Msg> {
         if let Some(composer) = self.composers.get(&id) {
             let look = compose::Look {
                 from: self.sender_label(&composer.draft.account),
-                discard_armed: self.discard_armed(id),
+                asking: self.view.asking.contains(&id),
             };
             return composer.view(id, self.configs.len() > 1, &self.contacts, look);
         }
@@ -2180,12 +2198,20 @@ impl Moth {
             };
             if !others.is_empty() {
                 sheets = sheets.push(note(format!("More from {}", message.from.display())));
+                // Each of the sender's other mails opens when clicked, so it
+                // can be answered, flagged or deleted; hovering lifts it.
                 for other in others.iter().take(MORE_FROM) {
+                    let hovered = self.view.hovered_sheet == Some(other.id);
+                    let sheet = container(message_view(other, 19.0, &self.view.letter(other), &me))
+                        .padding([32.0, SHEET_PADDING])
+                        .center_x(Length::Fill)
+                        .style(style::sheet(if hovered { 0.9 } else { 0.5 }));
                     sheets = sheets.push(paper(
-                        container(message_view(other, 19.0, &self.view.letter(other), &me))
-                            .padding([32.0, SHEET_PADDING])
-                            .center_x(Length::Fill)
-                            .style(style::sheet(0.5)),
+                        mouse_area(sheet)
+                            .on_press(Msg::Open(other.id))
+                            .on_enter(Msg::HoverSheet(Some(other.id)))
+                            .on_exit(Msg::HoverSheet(None))
+                            .interaction(iced::mouse::Interaction::Pointer),
                     ));
                 }
                 if let Some(rest) = others.len().checked_sub(MORE_FROM).filter(|&n| n > 0) {
@@ -2351,9 +2377,6 @@ const SHADOW_ROOM: f32 = 14.0;
 
 /// How long opening a mail animates.
 const OPEN_TIME: Duration = Duration::from_millis(320);
-
-/// How long the discard button waits for its second press.
-const DISCARD_CONFIRM: Duration = Duration::from_secs(2);
 
 /// A mail opened sooner than this after the previous one shows at once.
 const OPEN_SKIP: Duration = Duration::from_millis(250);
@@ -3036,22 +3059,55 @@ mod tests {
     }
 
     #[test]
-    fn discarding_written_mail_takes_two_presses() {
+    fn a_mail_from_more_from_can_be_opened_and_acted_on() {
+        let mut moth = moth_with_store();
+        let first = moth.selected.unwrap();
+        let other = moth
+            .messages
+            .iter()
+            .find(|m| m.id != first)
+            .map(|m| m.id)
+            .unwrap();
+        moth.view.hovered_sheet = Some(other);
+        let _ = moth.update(Msg::Open(other));
+        assert_eq!(moth.selected, Some(other));
+        assert_eq!(moth.view.hovered_sheet, None);
+        // The toolbar now works on it.
+        let _ = moth.update(Msg::ToggleFlag);
+        assert!(
+            moth.messages
+                .iter()
+                .find(|m| m.id == other)
+                .unwrap()
+                .flagged
+        );
+    }
+
+    #[test]
+    fn closing_written_mail_asks_first() {
         let mut moth = moth_with_store();
         let empty = window::Id::unique();
         moth.composers
             .insert(empty, Composer::new(Draft::new("iCloud")));
-        let _ = moth.update(Msg::DiscardPressed(empty));
-        assert!(moth.composers[&empty].done, "nothing to lose: at once");
+        let _ = moth.update(Msg::CloseRequested(empty));
+        assert!(
+            !moth.view.asking.contains(&empty),
+            "nothing to lose: closes"
+        );
 
         let written = window::Id::unique();
         let mut c = Composer::new(Draft::new("iCloud"));
         c.edit(Field::Subject("Hi".into()));
         moth.composers.insert(written, c);
-        let _ = moth.update(Msg::DiscardPressed(written));
+        let _ = moth.update(Msg::CloseRequested(written));
+        assert!(moth.view.asking.contains(&written));
         assert!(!moth.composers[&written].done);
-        assert!(moth.discard_armed(written));
-        let _ = moth.update(Msg::DiscardPressed(written));
+        // × again: never mind.
+        let _ = moth.update(Msg::CloseRequested(written));
+        assert!(!moth.view.asking.contains(&written));
+        // Discard throws it away.
+        let _ = moth.update(Msg::CloseRequested(written));
+        let _ = moth.update(Msg::DiscardDraft(written));
         assert!(moth.composers[&written].done);
     }
 

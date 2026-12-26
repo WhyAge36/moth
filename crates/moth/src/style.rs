@@ -156,11 +156,12 @@ pub fn sheet(lift: f32) -> impl Fn(&Theme) -> container::Style {
     move |_theme| container::Style {
         background: Some(palette().pane.into()),
         border: Border::default().rounded(RADIUS),
-        // All around, barely offset: the sheet floats rather than drops.
+        // All around and soft, and no wider than the margin the reader
+        // keeps around its sheets, so it is never cut off.
         shadow: iced::Shadow {
-            color: Color::from_rgba(0.0, 0.0, 0.0, 0.35 + 0.25 * lift),
-            offset: iced::Vector::new(0.0, 2.0 * lift),
-            blur_radius: 12.0 + 18.0 * lift,
+            color: Color::from_rgba(0.0, 0.0, 0.0, 0.22 + 0.12 * lift),
+            offset: iced::Vector::new(0.0, lift),
+            blur_radius: 7.0 + 5.0 * lift,
         },
         ..container::Style::default()
     }

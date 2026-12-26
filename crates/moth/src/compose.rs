@@ -50,8 +50,8 @@ pub struct DraftSource {
 pub struct Look {
     /// The sending account as people see it: the real name or address.
     pub from: String,
-    /// Discard was pressed once and waits for a second press.
-    pub discard_armed: bool,
+    /// × was pressed with something written: ask whether to keep it.
+    pub asking: bool,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -241,32 +241,41 @@ impl Composer {
             .style(style::ghost)
             .on_press(Msg::ComposerAttach(id));
 
-        // Throwing a mail away asks for a second press.
-        let discard: Element<'a, Msg> = if look.discard_armed {
-            button(
-                row![
-                    Icon::Trash.view(16.0, style::error()),
-                    text("Press again to discard")
-                        .size(12)
-                        .color(style::error()),
-                ]
-                .spacing(6)
-                .align_y(Alignment::Center),
-            )
-            .padding(6)
+        // × closes. With something written it first asks whether to keep
+        // it as a draft; × again changes its mind.
+        let close = button(Icon::Close.view(14.0, style::muted()))
+            .padding(7)
             .style(style::ghost)
-            .on_press(Msg::DiscardPressed(id))
+            .on_press(Msg::CloseRequested(id));
+        let choice = |label: &'static str, colour: iced::Color, msg: Msg| {
+            button(
+                text(label)
+                    .size(13)
+                    .font(style::text(Weight::Semibold))
+                    .color(colour),
+            )
+            .padding([5, 10])
+            .style(style::ghost)
+            .on_press(msg)
+        };
+        let left: Element<'a, Msg> = if look.asking {
+            row![
+                close,
+                choice("Save draft", style::accent(), Msg::CloseSave(id)),
+                choice("Discard", style::error(), Msg::DiscardDraft(id)),
+            ]
+            .spacing(2)
+            .align_y(Alignment::Center)
             .into()
         } else {
-            button(Icon::Trash.view(16.0, style::muted()))
-                .padding(6)
-                .style(style::ghost)
-                .on_press(Msg::DiscardPressed(id))
+            row![close, from]
+                .spacing(2)
+                .align_y(Alignment::Center)
                 .into()
         };
 
         let top = mouse_area(
-            row![discard, from, space::horizontal(), attach, send]
+            row![left, space::horizontal(), attach, send]
                 .spacing(6)
                 .height(crate::TOP_BAR)
                 .align_y(Alignment::Center),
