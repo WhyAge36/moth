@@ -112,8 +112,6 @@ struct Moth {
     selected: Option<MessageId>,
     /// `Some` while the search field is visible.
     search: Option<String>,
-    /// Reader takes the whole window.
-    expanded: bool,
     swipe: Swipe,
     /// Accounts from the config, for sync and server actions.
     configs: Vec<Account>,
@@ -230,7 +228,6 @@ enum Msg {
     ReplyAll,
     Forward,
     Compose,
-    ToggleExpand,
     DragWindow(window::Id),
     WindowOpened(window::Id),
     WindowClosed(window::Id),
@@ -286,7 +283,6 @@ impl Moth {
             folder: Folder::Inbox,
             selected: None,
             search: None,
-            expanded: false,
             swipe: Swipe::default(),
             configs: Vec::new(),
             recent_days: 0,
@@ -1286,7 +1282,6 @@ impl Moth {
                     return save;
                 }
             }
-            Msg::ToggleExpand => self.expanded = !self.expanded,
             Msg::DragWindow(id) => return window::drag(id),
             #[cfg(target_os = "macos")]
             Msg::WindowOpened(id) => {
@@ -1403,7 +1398,6 @@ impl Moth {
                 Some(id) if self.is_draft(id) => Msg::Open(id),
                 _ => return Task::none(),
             },
-            Key::Named(Named::Escape) if self.expanded => Msg::ToggleExpand,
             Key::Named(Named::ArrowDown) | Key::Character("j") => return self.move_selection(1),
             Key::Named(Named::ArrowUp) | Key::Character("k") => return self.move_selection(-1),
             Key::Named(Named::Delete | Named::Backspace) | Key::Character("d") => Msg::Delete,
@@ -1415,7 +1409,6 @@ impl Moth {
             Key::Character("z") => Msg::Undo,
             Key::Character("f") => Msg::Forward,
             Key::Character("c") => Msg::Compose,
-            Key::Character("e") => Msg::ToggleExpand,
             Key::Character("1") => Msg::Folder(Folder::Inbox),
             Key::Character("2") => Msg::Folder(Folder::Sent),
             Key::Character("3") => Msg::Folder(Folder::Flagged),
@@ -1483,13 +1476,8 @@ impl Moth {
             container(self.toolbar()).padding([0.0, SHADOW_ROOM - 4.0]),
             self.reader()
         ];
-        let body: Element<'_, Msg> = if self.expanded {
-            reader.into()
-        } else {
-            // The reader's shadow margin is the gap to the sidebar.
-            row![self.sidebar(), reader].into()
-        };
-        let window = container(body)
+        // The reader's shadow margin is the gap to the sidebar.
+        let window = container(row![self.sidebar(), reader])
             .padding([6, 10])
             .width(Length::Fill)
             .height(Length::Fill)
@@ -1734,24 +1722,17 @@ impl Moth {
     /// on the window background, the other mail from the same sender, each
     /// in a sheet of its own. Scrolling moves through all of them.
     fn reader(&self) -> Element<'_, Msg> {
-        let expand = || {
-            row![
-                space::horizontal(),
-                icon_button(Icon::Expand, style::faint(), Msg::ToggleExpand)
-            ]
-        };
         let Some(message) = self.selected() else {
-            return container(column![
-                expand(),
+            return container(
                 container(Icon::Moth.view(
                     72.0,
                     iced::Color {
                         a: 0.35,
                         ..style::faint()
-                    }
+                    },
                 ))
-                .center(Length::Fill)
-            ])
+                .center(Length::Fill),
+            )
             .padding(10)
             .width(Length::Fill)
             .height(Length::Fill)
@@ -1773,13 +1754,13 @@ impl Moth {
             let min_height = (size.height - peek - SHADOW_ROOM).max(0.0);
 
             let body = container(message_view(message, 28.0, &self.view.letter(message)))
-                .padding(iced::Padding::new(30.0).top(0).bottom(36))
+                .padding(iced::Padding::new(30.0).top(30).bottom(36))
                 .max_width(720);
             // A row is as tall as its tallest child: the zero-width space
             // gives the sheet its minimum height.
             let main = container(row![
                 Space::new().width(1).height(min_height),
-                column![expand(), body].width(Length::Fill),
+                container(body).width(Length::Fill),
             ])
             .padding(10)
             .width(Length::Fill)
@@ -2396,7 +2377,6 @@ mod tests {
             folder: Folder::Inbox,
             selected: None,
             search: None,
-            expanded: false,
             swipe: Swipe::default(),
             configs: vec![account],
             recent_days: 90,
