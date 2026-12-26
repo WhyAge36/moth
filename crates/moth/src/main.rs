@@ -1879,7 +1879,12 @@ impl Moth {
                 rich_text(title).size(20).wrapping(text::Wrapping::None),
                 self.sync_pulse(),
                 space::horizontal(),
-                icon_button(Icon::Compose, style::muted(), Msg::Compose),
+                hint(
+                    icon_button(Icon::Compose, style::muted(), Msg::Compose),
+                    "New mail",
+                    Some("c"),
+                    iced::widget::tooltip::Position::Bottom,
+                ),
             ]
             .spacing(10)
             .height(TOP_BAR)
@@ -1896,7 +1901,19 @@ impl Moth {
             } else {
                 style::muted()
             };
-            icon_button(folder_icon(folder), color, Msg::Folder(folder))
+            let (label, key) = match folder {
+                Folder::Inbox => ("Inbox", "1"),
+                Folder::Sent => ("Sent", "2"),
+                Folder::Flagged => ("Flagged", "3"),
+                Folder::Trash => ("Bin", "4"),
+                Folder::Drafts => ("Drafts", "5"),
+            };
+            hint(
+                icon_button(folder_icon(folder), color, Msg::Folder(folder)),
+                label,
+                Some(key),
+                iced::widget::tooltip::Position::Bottom,
+            )
         }))
         .spacing(10);
         let folders = container(folders).center_x(Length::Fill);
@@ -2075,45 +2092,54 @@ impl Moth {
         };
         // The active profile sits in a soft accent disc; the others are
         // quiet outlines.
-        button(
-            container(label)
-                .center(26)
-                .style(move |_theme: &Theme| container::Style {
-                    background: active.then(|| {
-                        iced::Color {
-                            a: 0.16,
-                            ..style::accent()
-                        }
-                        .into()
-                    }),
-                    border: iced::Border {
-                        color: if active || i == 0 {
-                            iced::Color::TRANSPARENT
-                        } else {
-                            style::faint()
+        let profile =
+            button(
+                container(label)
+                    .center(26)
+                    .style(move |_theme: &Theme| container::Style {
+                        background: active.then(|| {
+                            iced::Color {
+                                a: 0.16,
+                                ..style::accent()
+                            }
+                            .into()
+                        }),
+                        border: iced::Border {
+                            color: if active || i == 0 {
+                                iced::Color::TRANSPARENT
+                            } else {
+                                style::faint()
+                            },
+                            width: 1.2,
+                            radius: 13.0.into(),
                         },
-                        width: 1.2,
-                        radius: 13.0.into(),
-                    },
-                    ..container::Style::default()
-                }),
+                        ..container::Style::default()
+                    }),
+            )
+            .on_press(Msg::Profile(i))
+            .padding(2)
+            .style(style::ghost);
+        // Profiles step with [ and ] (or a sideways swipe).
+        let label = if i == 0 { "All accounts" } else { "Account" };
+        hint(
+            profile,
+            label,
+            Some("[ ]"),
+            iced::widget::tooltip::Position::Top,
         )
-        .on_press(Msg::Profile(i))
-        .padding(2)
-        .style(style::ghost)
-        .into()
     }
 
     fn toolbar(&self) -> Element<'_, Msg> {
         let has_selection = self.selected.is_some();
         let flagged = self.selected().is_some_and(|m| m.flagged);
-        let action = |icon, color, msg| {
+        let action = |icon, color, msg, label, key| {
             // Nothing to act on: the icons rest, visibly unavailable.
             let color = if has_selection { color } else { style::faint() };
             let b = button(icons::Icon::view(icon, 16.0, color))
                 .padding(5)
                 .style(style::ghost);
-            if has_selection { b.on_press(msg) } else { b }
+            let b = if has_selection { b.on_press(msg) } else { b };
+            hint(b, label, Some(key), iced::widget::tooltip::Position::Bottom)
         };
         mouse_area(
             row![
@@ -2125,12 +2151,20 @@ impl Moth {
                     } else {
                         style::muted()
                     },
-                    Msg::ToggleFlag
+                    Msg::ToggleFlag,
+                    if flagged { "Unflag" } else { "Flag" },
+                    "s"
                 ),
-                action(Icon::Reply, style::muted(), Msg::Reply),
-                action(Icon::ReplyAll, style::muted(), Msg::ReplyAll),
-                action(Icon::Forward, style::muted(), Msg::Forward),
-                action(Icon::Trash, style::muted(), Msg::Delete),
+                action(Icon::Reply, style::muted(), Msg::Reply, "Reply", "r"),
+                action(
+                    Icon::ReplyAll,
+                    style::muted(),
+                    Msg::ReplyAll,
+                    "Reply all",
+                    "a"
+                ),
+                action(Icon::Forward, style::muted(), Msg::Forward, "Forward", "f"),
+                action(Icon::Trash, style::muted(), Msg::Delete, "Delete", "d"),
             ]
             .spacing(4)
             .height(TOP_BAR)
@@ -2167,6 +2201,12 @@ impl Moth {
             // The same mail in another folder (say, sent to yourself) is
             // not more mail.
             .filter(|m| m.message_id.is_none() || m.message_id != message.message_id)
+            .collect();
+        // Nor are two copies of one mail among the others.
+        let mut seen = std::collections::HashSet::new();
+        let others: Vec<&Message> = others
+            .into_iter()
+            .filter(|m| m.message_id.as_deref().is_none_or(|id| seen.insert(id)))
             .collect();
 
         let me: Vec<&str> = self.configs.iter().map(|a| a.address.as_str()).collect();
@@ -2867,6 +2907,61 @@ fn one_line<'a>(text: iced::widget::Text<'a>) -> Element<'a, Msg> {
         .width(Length::Fill)
         .clip(true)
         .into()
+}
+
+/// How long the pointer rests on a button before its hint shows.
+const HINT_DELAY: Duration = Duration::from_millis(800);
+
+/// A small hint on a long hover: what the control does and its key, e.g.
+/// "Reply  r". Same pill as the toast, so it belongs to the app.
+pub(crate) fn hint<'a>(
+    content: impl Into<Element<'a, Msg>>,
+    label: &'static str,
+    key: Option<&'static str>,
+    position: iced::widget::tooltip::Position,
+) -> Element<'a, Msg> {
+    let mut pill = row![text(label).size(12).color(style::text_color())]
+        .spacing(8)
+        .align_y(Alignment::Center);
+    if let Some(key) = key {
+        pill = pill.push(
+            container(
+                text(key)
+                    .size(11)
+                    .font(style::text(Weight::Semibold))
+                    .color(style::muted()),
+            )
+            .padding([1, 5])
+            .style(|_theme: &Theme| container::Style {
+                border: iced::Border {
+                    color: style::palette().selected,
+                    width: 1.0,
+                    radius: 4.0.into(),
+                },
+                ..container::Style::default()
+            }),
+        );
+    }
+    iced::widget::tooltip(
+        content,
+        container(pill)
+            .padding([5, 10])
+            .style(|_theme: &Theme| container::Style {
+                background: Some(style::palette().raised.into()),
+                border: iced::Border::default().rounded(8),
+                shadow: iced::Shadow {
+                    color: iced::Color::from_rgba(0.0, 0.0, 0.0, 0.3),
+                    offset: iced::Vector::new(0.0, 2.0),
+                    blur_radius: 8.0,
+                },
+                ..container::Style::default()
+            }),
+        position,
+    )
+    .gap(6)
+    .delay(HINT_DELAY)
+    .snap_within_viewport(true)
+    .into()
 }
 
 fn icon_button<'a>(icon: Icon, color: iced::Color, msg: Msg) -> Element<'a, Msg> {

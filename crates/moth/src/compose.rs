@@ -235,18 +235,38 @@ impl Composer {
         .padding([5, 12])
         .style(style::primary)
         .on_press_maybe((!self.sending && !self.loading_attachments).then_some(Msg::Send(id)));
+        #[cfg(target_os = "macos")]
+        const SEND_KEY: &str = "\u{2318} \u{21a9}";
+        #[cfg(not(target_os = "macos"))]
+        const SEND_KEY: &str = "Ctrl+Enter";
+        let send = crate::hint(
+            send,
+            "Send",
+            Some(SEND_KEY),
+            iced::widget::tooltip::Position::Bottom,
+        );
 
-        let attach = button(Icon::Attach.view(16.0, style::muted()))
-            .padding(6)
-            .style(style::ghost)
-            .on_press(Msg::ComposerAttach(id));
+        let attach = crate::hint(
+            button(Icon::Attach.view(16.0, style::muted()))
+                .padding(6)
+                .style(style::ghost)
+                .on_press(Msg::ComposerAttach(id)),
+            "Attach files",
+            None,
+            iced::widget::tooltip::Position::Bottom,
+        );
 
         // × closes. With something written it first asks whether to keep
         // it as a draft; × again changes its mind.
-        let close = button(Icon::Close.view(14.0, style::muted()))
-            .padding(7)
-            .style(style::ghost)
-            .on_press(Msg::CloseRequested(id));
+        let close = crate::hint(
+            button(Icon::Close.view(14.0, style::muted()))
+                .padding(7)
+                .style(style::ghost)
+                .on_press(Msg::CloseRequested(id)),
+            "Close",
+            Some("esc"),
+            iced::widget::tooltip::Position::Bottom,
+        );
         let choice = |label: &'static str, colour: iced::Color, msg: Msg| {
             button(
                 text(label)
