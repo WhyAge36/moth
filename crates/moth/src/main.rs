@@ -147,6 +147,11 @@ struct ViewState {
     letters: RefCell<HashMap<MessageId, Rc<Vec<letter::Shown>>>>,
     /// Each message's searchable text, lowercased and without accents.
     folded: RefCell<HashMap<MessageId, Rc<str>>>,
+    /// When the selection last changed, to skip the open animation while
+    /// stepping through the list.
+    last_open: Option<Instant>,
+    /// Since when a sync has been running without a pause.
+    syncing_since: Option<Instant>,
 }
 
 impl ViewState {
@@ -484,17 +489,21 @@ impl Moth {
         )
     }
 
-    /// A small accent dot that breathes while mail is syncing.
-    /// "Syncing", breathing softly next to the title while mail syncs.
+    /// "Syncing", breathing softly next to the title while a sync takes a
+    /// while.
     fn sync_pulse(&self) -> Element<'_, Msg> {
-        if self.syncing == 0 {
+        let shown = self
+            .view
+            .syncing_since
+            .map(|since| since + SYNC_SHOW_AFTER)
+            .filter(|&from| self.syncing > 0 && self.now >= from);
+        let Some(from) = shown else {
             return space().into();
-        }
-        let t = self
-            .now
-            .saturating_duration_since(START.with(|s| *s))
-            .as_secs_f32();
-        let alpha = 0.45 + 0.55 * (0.5 + 0.5 * (t * std::f32::consts::TAU / 1.8).sin());
+        };
+        // Starts at its quietest, so it eases in.
+        let t = self.now.saturating_duration_since(from).as_secs_f32();
+        let breath = 0.5 - 0.5 * (t * std::f32::consts::TAU / 1.8).cos();
+        let alpha = 0.35 + 0.45 * breath;
         text("Syncing")
             .size(12)
             .font(style::text(Weight::Semibold))
@@ -833,7 +842,14 @@ impl Moth {
         let before = self.selected;
         let task = self.handle(msg);
         if self.selected != before && self.selected.is_some() {
-            self.opened_at = Some(Instant::now());
+            // Stepping through the list quickly (holding j) does not bob.
+            let now = Instant::now();
+            let quick = self
+                .view
+                .last_open
+                .is_some_and(|at| now.duration_since(at) < OPEN_SKIP);
+            self.opened_at = (!quick).then_some(now);
+            self.view.last_open = Some(now);
             return Task::batch([
                 task,
                 operation::snap_to(READER_ID, scrollable::RelativeOffset::START),
@@ -919,6 +935,11 @@ impl Moth {
             }
             Msg::Frame(at) => {
                 self.now = at;
+                if self.syncing == 0 {
+                    self.view.syncing_since = None;
+                } else {
+                    self.view.syncing_since.get_or_insert(at);
+                }
                 if self
                     .opened_at
                     .is_some_and(|since| at.saturating_duration_since(since) >= OPEN_TIME)
@@ -1747,31 +1768,27 @@ impl Moth {
             .filter(|m| m.message_id.is_none() || m.message_id != message.message_id)
             .collect();
 
+        let me: Vec<&str> = self.configs.iter().map(|a| a.address.as_str()).collect();
         responsive(move |size| {
-            // Leave the next sheet peeking in at the bottom, so it is clear
-            // there is more below.
-            let peek = if others.is_empty() { 0.0 } else { 120.0 };
-            let min_height = (size.height - peek - SHADOW_ROOM).max(0.0);
+            // A short mail still gets a page of its own, but the window
+            // frames it rather than the sheet filling the window.
+            let min_height = (size.height * 0.55).max(0.0);
 
-            let body = container(message_view(message, 28.0, &self.view.letter(message)))
-                .padding(iced::Padding::new(30.0).top(30).bottom(36))
-                .max_width(720);
+            let body = container(message_view(message, 28.0, &self.view.letter(message), &me))
+                .padding(iced::Padding::new(SHEET_PADDING).top(40).bottom(48))
+                .center_x(Length::Fill);
             // A row is as tall as its tallest child: the zero-width space
             // gives the sheet its minimum height.
-            let main = container(row![
-                Space::new().width(1).height(min_height),
-                container(body).width(Length::Fill),
-            ])
-            .padding(10)
-            .width(Length::Fill)
-            .style(style::sheet(1.0));
+            let main = container(row![Space::new().width(0).height(min_height), body])
+                .width(Length::Fill)
+                .style(style::sheet(1.0));
 
             // Opening a mail: the sheet's content fades in under a cover in
             // the sheet's own colour, and the whole stack rises a little.
             let progress = self.open_progress();
             let main: Element<'_, Msg> = if progress < 1.0 {
                 let cover = iced::Color {
-                    a: 1.0 - progress,
+                    a: 0.7 * (1.0 - progress),
                     ..style::palette().pane
                 };
                 iced::widget::stack![
@@ -1793,41 +1810,40 @@ impl Moth {
 
             // Room on every side, inside the scroll area, so the shadows
             // are not clipped at its edges.
-            let mut sheets = column![main].spacing(16).padding(
+            let mut sheets = column![paper(main)].spacing(16).padding(
                 iced::Padding::new(SHADOW_ROOM)
                     .top(SHADOW_ROOM + rise)
                     .bottom(SHADOW_ROOM * 2.0),
             );
-            if !others.is_empty() {
-                sheets = sheets.push(
+            // A quiet line set on the text column's edge, between sheets.
+            let note = |label: String| {
+                paper(
                     container(
-                        text(format!("More from {}", message.from.display()))
-                            .size(12)
-                            .font(style::text(Weight::Semibold))
-                            .color(style::faint()),
-                    )
-                    .padding([4, 28]),
-                );
-                for other in others.iter().take(MORE_FROM) {
-                    sheets = sheets.push(
                         container(
-                            container(message_view(other, 19.0, &self.view.letter(other)))
-                                .max_width(720),
-                        )
-                        .padding([30, 40])
-                        .width(Length::Fill)
-                        .style(style::sheet(0.5)),
-                    );
-                }
-                if let Some(rest) = others.len().checked_sub(MORE_FROM).filter(|&n| n > 0) {
-                    sheets = sheets.push(
-                        container(
-                            text(format!("and {rest} more"))
+                            text(label)
                                 .size(12)
+                                .font(style::text(Weight::Semibold))
                                 .color(style::muted()),
                         )
-                        .padding([4, 28]),
-                    );
+                        .max_width(TEXT_WIDTH)
+                        .width(Length::Fill),
+                    )
+                    .padding([6.0, SHEET_PADDING])
+                    .center_x(Length::Fill),
+                )
+            };
+            if !others.is_empty() {
+                sheets = sheets.push(note(format!("More from {}", message.from.display())));
+                for other in others.iter().take(MORE_FROM) {
+                    sheets = sheets.push(paper(
+                        container(message_view(other, 19.0, &self.view.letter(other), &me))
+                            .padding([32.0, SHEET_PADDING])
+                            .center_x(Length::Fill)
+                            .style(style::sheet(0.5)),
+                    ));
+                }
+                if let Some(rest) = others.len().checked_sub(MORE_FROM).filter(|&n| n > 0) {
+                    sheets = sheets.push(note(format!("and {rest} more")));
                 }
             }
             scrollable(sheets)
@@ -1895,22 +1911,37 @@ fn unique_path(dir: &std::path::Path, name: &str) -> std::path::PathBuf {
 /// How many of the sender's other mails the reader shows below the open one.
 const MORE_FROM: usize = 10;
 
+/// The widest a sheet of paper in the reader gets; wider windows frame it.
+const SHEET_WIDTH: f32 = 760.0;
+/// The widest the text on a sheet runs, for comfortable lines.
+const TEXT_WIDTH: f32 = 640.0;
+/// Space between a sheet's edge and its text, at the least.
+const SHEET_PADDING: f32 = 48.0;
+
+/// A sheet at most [`SHEET_WIDTH`] wide, centred in the reader.
+fn paper<'a>(sheet: impl Into<Element<'a, Msg>>) -> Element<'a, Msg> {
+    container(container(sheet).max_width(SHEET_WIDTH))
+        .center_x(Length::Fill)
+        .into()
+}
+
 /// Margin around the reader's sheets, for their shadows.
 const SHADOW_ROOM: f32 = 14.0;
 
 /// How long opening a mail animates.
 const OPEN_TIME: Duration = Duration::from_millis(320);
 
+/// A mail opened sooner than this after the previous one shows at once.
+const OPEN_SKIP: Duration = Duration::from_millis(250);
+
+/// Syncing this long before "Syncing" shows: quick syncs pass unnoticed.
+const SYNC_SHOW_AFTER: Duration = Duration::from_millis(600);
+
 /// The reader's scrollable, to jump back to the top.
 const READER_ID: &str = "reader";
 
 /// How long a toast stays, fade included.
 const TOAST_TIME: Duration = Duration::from_millis(2600);
-
-thread_local! {
-    /// When the app started: the clock for the sync pulse.
-    static START: Instant = Instant::now();
-}
 
 /// A confirmation such as "Moved to bin", with an optional quiet hint.
 #[derive(Debug, Clone, Copy)]
@@ -1987,40 +2018,49 @@ fn message_view<'a>(
     message: &'a Message,
     subject_size: f32,
     letter: &[letter::Shown],
+    me: &[&str],
 ) -> Element<'a, Msg> {
-    let page = column![
-        text(&message.subject)
+    let weight = if subject_size >= 20.0 {
+        style::display(Weight::Bold)
+    } else {
+        style::text(Weight::Bold)
+    };
+    let subject = if message.subject.trim().is_empty() {
+        text("No subject")
             .size(subject_size)
-            .font(if subject_size >= 20.0 {
-                style::display(Weight::Bold)
-            } else {
-                style::text(Weight::Bold)
-            }),
-        row![
-            column![
-                row![
-                    text(message.from.display())
-                        .size(13)
-                        .font(style::text(Weight::Semibold))
-                        .wrapping(text::Wrapping::None),
-                    one_line(text(&message.from.email).size(13).color(style::faint())),
-                ]
-                .spacing(8),
-            ]
-            .extend({
-                let line = recipients_line(message);
-                (!line.is_empty()).then(|| one_line(text(line).size(12).color(style::faint())))
+            .font(iced::Font {
+                style: iced::font::Style::Italic,
+                ..weight
             })
-            .spacing(2),
-            text(format_date(message.date))
-                .size(13)
-                .color(style::faint())
-                .wrapping(text::Wrapping::None),
-        ]
-        .spacing(12)
-        .align_y(Alignment::Center),
+            .color(style::muted())
+    } else {
+        text(&message.subject).size(subject_size).font(weight)
+    };
+    // Name, address, and the date at the end of the same line.
+    let mut sender = row![
+        text(message.from.display())
+            .size(13)
+            .font(style::text(Weight::Semibold))
+            .wrapping(text::Wrapping::None),
     ]
-    .spacing(16);
+    .spacing(8)
+    .align_y(Alignment::Center);
+    sender = match shown_address(&message.from) {
+        Some(email) => sender.push(one_line(text(email).size(13).color(style::muted()))),
+        None => sender.push(space::horizontal()),
+    };
+    sender = sender.push(
+        text(format_full_date(message.date))
+            .size(13)
+            .color(style::muted())
+            .wrapping(text::Wrapping::None),
+    );
+    let mut header = column![sender].spacing(3);
+    let line = recipients_line(message, me);
+    if !line.is_empty() {
+        header = header.push(one_line(text(line).size(12).color(style::muted())));
+    }
+    let page = column![subject, header].spacing(16);
     let page = if message.attachments.is_empty() {
         page
     } else {
@@ -2044,16 +2084,64 @@ fn message_view<'a>(
             .vertical_spacing(6),
         )
     };
-    page.push(body_view(letter, subject_size < 20.0)).into()
+    container(page.push(body_view(letter, subject_size < 20.0)))
+        .max_width(TEXT_WIDTH)
+        .into()
 }
 
-/// "to Zoe, Luca and 3 more": who else got this mail, by first name.
-fn recipients_line(message: &Message) -> String {
-    let names: Vec<&str> = message
-        .to
+/// The sender's address, when it adds something next to the name: not when
+/// the name already says it, and not a long relay address nobody can read.
+fn shown_address(from: &moth_core::model::Address) -> Option<&str> {
+    let name = from.name.as_deref().filter(|n| !n.trim().is_empty())?;
+    let email = from.email.as_str();
+    let local = email.split('@').next().unwrap_or_default().to_lowercase();
+    let relay = ["bounce", "noreply", "no-reply", "donotreply", "_at_", "mailer-daemon"]
         .iter()
-        .chain(&message.cc)
-        .map(|a| a.display().split_whitespace().next().unwrap_or(&a.email))
+        .any(|r| local.contains(r))
+        // "Zoe via list": the address is the list's, not Zoe's.
+        || name.contains(" via ");
+    let repeats = name.to_lowercase().contains(&email.to_lowercase());
+    (!repeats && !relay && email.chars().count() <= 32).then_some(email)
+}
+
+/// "Zoe Keller" and "Anna von Arx" are people: shown by first name. "Chor
+/// Seeland" or "Mail Delivery System" are not, and keep their full name.
+fn looks_like_person(name: &str) -> bool {
+    let words: Vec<&str> = name.split_whitespace().collect();
+    let capitalised = |w: &&str| {
+        let mut chars = w.chars();
+        chars.next().is_some_and(char::is_uppercase)
+            && chars.clone().count() >= 1
+            && chars.all(|c| c.is_lowercase() || c == '-' || c == '\'')
+    };
+    let particle = |w: &&str| ["von", "van", "de", "der", "da", "di", "du", "le"].contains(w);
+    match words.as_slice() {
+        [first, last] => capitalised(first) && capitalised(last),
+        // Three capitalised words are as often a service ("Hide My Email").
+        [first, middle, last] => capitalised(first) && particle(middle) && capitalised(last),
+        _ => false,
+    }
+}
+
+/// "to Zoe, Luca and 3 more": who else got this mail, people by first name.
+/// Empty when it went only to one of the user's own addresses.
+fn recipients_line(message: &Message, me: &[&str]) -> String {
+    let all: Vec<&moth_core::model::Address> = message.to.iter().chain(&message.cc).collect();
+    if let [only] = all.as_slice()
+        && me.iter().any(|m| m.eq_ignore_ascii_case(&only.email))
+    {
+        return String::new();
+    }
+    let names: Vec<&str> = all
+        .iter()
+        .map(|a| {
+            let name = a.display();
+            if looks_like_person(name) {
+                name.split_whitespace().next().unwrap_or(name)
+            } else {
+                name
+            }
+        })
         .collect();
     match names.as_slice() {
         [] => String::new(),
@@ -2318,6 +2406,23 @@ fn format_date(seconds: i64) -> String {
     date.strftime(format).to_string()
 }
 
+/// The reader's date: "Wed 7 Oct, 18:30", with the year when it is not
+/// this one.
+fn format_full_date(seconds: i64) -> String {
+    let Ok(timestamp) = Timestamp::from_second(seconds) else {
+        return String::new();
+    };
+    let tz = TimeZone::system();
+    let date = timestamp.to_zoned_datetime(tz.clone());
+    let now = ZonedDateTime::now().with_time_zone(tz);
+    let format = if date.year() == now.year() {
+        "%a %-d %b, %H:%M"
+    } else {
+        "%a %-d %b %Y, %H:%M"
+    };
+    date.strftime(format).to_string()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2418,6 +2523,56 @@ mod tests {
         moth.search = None;
         let _ = moth.key(press("/", "/", Modifiers::COMMAND));
         assert!(moth.search.is_none());
+    }
+
+    #[test]
+    fn reader_header_stays_short() {
+        use moth_core::model::Address;
+        let addr = |name: Option<&str>, email: &str| Address {
+            name: name.map(str::to_owned),
+            email: email.into(),
+        };
+        assert_eq!(
+            shown_address(&addr(Some("TCS Seeland"), "vorstand@chor-seeland.ch")),
+            Some("vorstand@chor-seeland.ch")
+        );
+        // No name: the address is the name. Long relays and repeats go.
+        assert_eq!(shown_address(&addr(None, "zoe@x.ch")), None);
+        assert_eq!(
+            shown_address(&addr(
+                Some("Buchladen Brunner"),
+                "Newsletter_at_info_buchladen_ch_k3m9p@icloud.com"
+            )),
+            None
+        );
+        assert_eq!(shown_address(&addr(Some("zoe@x.ch"), "zoe@x.ch")), None);
+        assert_eq!(
+            shown_address(&addr(Some("Nina via info"), "info@musikverein.ch")),
+            None
+        );
+
+        assert!(looks_like_person("Zoe Keller"));
+        assert!(looks_like_person("Anna von Arx"));
+        assert!(!looks_like_person("TCS Seeland"));
+        assert!(!looks_like_person("Hide My Email"));
+
+        let message = Message {
+            to: vec![addr(Some("Hide My Email"), "a@b.c")],
+            ..Message::default()
+        };
+        assert_eq!(recipients_line(&message, &["a@b.c"]), "");
+        assert_eq!(recipients_line(&message, &[]), "to Hide My Email");
+        let message = Message {
+            to: vec![
+                addr(Some("Zoe Keller"), "z@x.ch"),
+                addr(Some("TCS Seeland"), "j@x.ch"),
+            ],
+            ..Message::default()
+        };
+        assert_eq!(
+            recipients_line(&message, &["z@x.ch"]),
+            "to Zoe and TCS Seeland"
+        );
     }
 
     #[test]
