@@ -236,7 +236,7 @@ pub fn search(_theme: &Theme, status: text_input::Status) -> text_input::Style {
             radius: 8.0.into(),
         },
         icon: palette().muted,
-        placeholder: palette().faint,
+        placeholder: palette().muted,
         value: palette().text,
         selection: Color {
             a: 0.35,
@@ -273,7 +273,7 @@ pub fn bare_input(_theme: &Theme, _status: text_input::Status) -> text_input::St
         background: Background::Color(Color::TRANSPARENT),
         border: Border::default(),
         icon: palette().muted,
-        placeholder: palette().faint,
+        placeholder: palette().muted,
         value: palette().text,
         selection: Color {
             a: 0.35,
@@ -286,7 +286,7 @@ pub fn bare_editor(_theme: &Theme, _status: text_editor::Status) -> text_editor:
     text_editor::Style {
         background: Background::Color(Color::TRANSPARENT),
         border: Border::default(),
-        placeholder: palette().faint,
+        placeholder: palette().muted,
         value: palette().text,
         selection: Color {
             a: 0.35,

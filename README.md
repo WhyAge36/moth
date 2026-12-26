@@ -63,4 +63,3 @@ Nix, write that file by hand (see `config.example.toml`) and check it with
 | `Cmd`+`Enter` | send (in a compose window) |
 | `Tab` | take the first address suggestion (in To or Cc) |
 | `Esc`, `Cmd`+`W` | close the compose window, saving it as a draft if changed |
-| `e` | reader full width |
