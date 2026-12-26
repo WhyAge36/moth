@@ -186,7 +186,7 @@ impl Composer {
             text(format!("From {}", self.draft.account))
                 .size(13)
                 .font(style::text(Weight::Semibold))
-                .color(style::MUTED),
+                .color(style::muted()),
         )
         .padding([4, 8])
         .style(style::ghost)
@@ -194,11 +194,11 @@ impl Composer {
 
         let send = button(
             row![
-                crate::icons::Icon::Sent.view(14.0, style::WINDOW),
+                crate::icons::Icon::Sent.view(14.0, style::palette().window),
                 text(if self.sending { "Sending" } else { "Send" })
                     .size(13)
                     .font(style::text(Weight::Bold))
-                    .color(style::WINDOW),
+                    .color(style::palette().window),
             ]
             .spacing(6)
             .align_y(Alignment::Center),
@@ -207,12 +207,12 @@ impl Composer {
         .style(style::primary)
         .on_press_maybe((!self.sending && !self.loading_attachments).then_some(Msg::Send(id)));
 
-        let attach = button(Icon::Attach.view(16.0, style::MUTED))
+        let attach = button(Icon::Attach.view(16.0, style::muted()))
             .padding(6)
             .style(style::ghost)
             .on_press(Msg::ComposerAttach(id));
 
-        let discard = button(Icon::Trash.view(16.0, style::MUTED))
+        let discard = button(Icon::Trash.view(16.0, style::muted()))
             .padding(6)
             .style(style::ghost)
             .on_press(Msg::DiscardDraft(id));
@@ -228,7 +228,7 @@ impl Composer {
         let line =
             |label: &'static str, value: &str, key: &'static str, on: fn(String) -> Field| {
                 row![
-                    text(label).size(13).color(style::FAINT).width(64),
+                    text(label).size(13).color(style::faint()).width(64),
                     text_input("", value)
                         .id(field_id(id, key))
                         .on_input(move |v| Msg::ComposerEdit(id, on(v)))
@@ -242,7 +242,7 @@ impl Composer {
         let mut to_row = line("To", &self.draft.to, "to", Field::To);
         if !self.show_cc {
             to_row = to_row.push(
-                button(text("Cc").size(12).color(style::FAINT))
+                button(text("Cc").size(12).color(style::faint()))
                     .padding([2, 6])
                     .style(style::ghost)
                     .on_press(Msg::ComposerShowCc(id)),
@@ -258,11 +258,11 @@ impl Composer {
                     text(c.display().to_owned())
                         .size(13)
                         .font(style::text(Weight::Semibold)),
-                    text(c.email.clone()).size(13).color(style::FAINT),
+                    text(c.email.clone()).size(13).color(style::faint()),
                     space::horizontal(),
                     text(if i == 0 { "Tab" } else { "" })
                         .size(11)
-                        .color(style::FAINT),
+                        .color(style::faint()),
                 ]
                 .spacing(8)
                 .align_y(Alignment::Center);
@@ -331,7 +331,7 @@ impl Composer {
                 ));
             }
             if self.loading_attachments {
-                chips = chips.push(text("Loading attachments").size(12).color(style::FAINT));
+                chips = chips.push(text("Loading attachments").size(12).color(style::faint()));
             }
             sheet = sheet.push(
                 container(chips.wrap().vertical_spacing(6))
@@ -342,7 +342,7 @@ impl Composer {
         }
         let mut sheet = sheet.push(body);
         if let Some(error) = &self.error {
-            sheet = sheet.push(text(error).size(12).color(style::ERROR));
+            sheet = sheet.push(text(error).size(12).color(style::error()));
         }
         let sheet = container(sheet)
             .padding(iced::Padding::new(20.0).top(8).bottom(12))
@@ -362,15 +362,15 @@ impl Composer {
 /// A rounded label for an attachment, with a remove button when `remove` is set.
 pub fn attachment_chip<'a>(name: &str, size: usize, remove: Option<Msg>) -> Element<'a, Msg> {
     let mut chip = row![
-        Icon::Attach.view(12.0, style::MUTED),
-        text(name.to_owned()).size(12).color(style::TEXT),
-        text(human_size(size)).size(12).color(style::FAINT),
+        Icon::Attach.view(12.0, style::muted()),
+        text(name.to_owned()).size(12).color(style::text_color()),
+        text(human_size(size)).size(12).color(style::faint()),
     ]
     .spacing(6)
     .align_y(Alignment::Center);
     if let Some(msg) = remove {
         chip = chip.push(
-            button(Icon::Close.view(10.0, style::MUTED))
+            button(Icon::Close.view(10.0, style::muted()))
                 .padding(2)
                 .style(style::ghost)
                 .on_press(msg),

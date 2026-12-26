@@ -4,19 +4,116 @@ use iced::font::Weight;
 use iced::widget::{button, container, rule, text_editor, text_input};
 use iced::{Background, Border, Color, Font, Theme, color};
 
-pub const WINDOW: Color = color!(0x0c0c0c);
-pub const PANE: Color = color!(0x181818);
-pub const HOVER: Color = color!(0x1f1f1f);
-pub const SELECTED: Color = color!(0x262626);
-pub const TEXT: Color = color!(0xededed);
-pub const MUTED: Color = color!(0x8a8a8a);
-pub const FAINT: Color = color!(0x4a4a4a);
-pub const ACCENT: Color = color!(0x3ec6ff);
-pub const ERROR: Color = color!(0xff6b6b);
-
 pub const RADIUS: f32 = 12.0;
-/// Background of the cards for further mail from the same sender.
-pub const CARD: Color = color!(0x202020);
+
+/// Moth's colours. The defaults are its own near-black look; a `[theme]` in
+/// the config replaces any of them, and the shades in between (hover,
+/// selection, cards) are mixed from the surface and text colours so they
+/// fit whatever palette is chosen.
+#[derive(Debug, Clone, Copy)]
+pub struct Palette {
+    pub window: Color,
+    pub pane: Color,
+    pub hover: Color,
+    pub selected: Color,
+    pub raised: Color,
+    pub text: Color,
+    pub muted: Color,
+    pub faint: Color,
+    pub accent: Color,
+    pub error: Color,
+}
+
+impl Default for Palette {
+    fn default() -> Self {
+        Self {
+            window: color!(0x0c0c0c),
+            pane: color!(0x181818),
+            hover: color!(0x1f1f1f),
+            selected: color!(0x262626),
+            raised: color!(0x303030),
+            text: color!(0xededed),
+            muted: color!(0x8a8a8a),
+            faint: color!(0x4a4a4a),
+            accent: color!(0x3ec6ff),
+            error: color!(0xff6b6b),
+        }
+    }
+}
+
+impl Palette {
+    pub fn from_theme(theme: &moth_core::config::Theme) -> Self {
+        let default = Self::default();
+        let colour = |value: &Option<String>| {
+            value
+                .as_deref()
+                .and_then(moth_core::config::parse_colour)
+                .map(|[r, g, b]| Color::from_rgb8(r, g, b))
+        };
+        let window = colour(&theme.background).unwrap_or(default.window);
+        let pane = colour(&theme.surface).unwrap_or(default.pane);
+        let text = colour(&theme.text).unwrap_or(default.text);
+        // Keep the hand-tuned greys unless the base colours change.
+        let themed = theme.background.is_some() || theme.surface.is_some() || theme.text.is_some();
+        let shade = |amount, fallback| {
+            if themed {
+                mix(pane, text, amount)
+            } else {
+                fallback
+            }
+        };
+        Self {
+            window,
+            pane,
+            hover: shade(0.04, default.hover),
+            selected: shade(0.075, default.selected),
+            raised: shade(0.12, default.raised),
+            text,
+            muted: colour(&theme.muted).unwrap_or_else(|| shade(0.5, default.muted)),
+            faint: colour(&theme.faint).unwrap_or_else(|| shade(0.2, default.faint)),
+            accent: colour(&theme.accent).unwrap_or(default.accent),
+            error: colour(&theme.error).unwrap_or(default.error),
+        }
+    }
+}
+
+/// `amount` of the way from `a` to `b`.
+fn mix(a: Color, b: Color, amount: f32) -> Color {
+    let t = amount.clamp(0.0, 1.0);
+    Color::from_rgb(
+        a.r + (b.r - a.r) * t,
+        a.g + (b.g - a.g) * t,
+        a.b + (b.b - a.b) * t,
+    )
+}
+
+static PALETTE: std::sync::OnceLock<Palette> = std::sync::OnceLock::new();
+
+/// Sets the colours; done once at startup, before anything is drawn.
+pub fn init(palette: Palette) {
+    let _ = PALETTE.set(palette);
+}
+
+/// The colours in use.
+pub fn palette() -> &'static Palette {
+    PALETTE.get_or_init(Palette::default)
+}
+
+pub fn text_color() -> Color {
+    palette().text
+}
+pub fn muted() -> Color {
+    palette().muted
+}
+pub fn faint() -> Color {
+    palette().faint
+}
+pub fn accent() -> Color {
+    palette().accent
+}
+pub fn error() -> Color {
+    palette().error
+}
 
 // SF Pro on macOS: Text for small sizes, Display for titles (20pt and up).
 // Elsewhere the system default sans-serif.
@@ -39,15 +136,15 @@ pub const fn display(weight: Weight) -> Font {
 
 pub fn window(_theme: &Theme) -> container::Style {
     container::Style {
-        background: Some(WINDOW.into()),
-        text_color: Some(TEXT),
+        background: Some(palette().window.into()),
+        text_color: Some(palette().text),
         ..container::Style::default()
     }
 }
 
 pub fn pane(_theme: &Theme) -> container::Style {
     container::Style {
-        background: Some(PANE.into()),
+        background: Some(palette().pane.into()),
         border: Border::default().rounded(RADIUS),
         ..container::Style::default()
     }
@@ -57,10 +154,10 @@ pub fn pane(_theme: &Theme) -> container::Style {
 pub fn ghost(_theme: &Theme, status: button::Status) -> button::Style {
     button::Style {
         background: match status {
-            button::Status::Hovered | button::Status::Pressed => Some(HOVER.into()),
+            button::Status::Hovered | button::Status::Pressed => Some(palette().hover.into()),
             _ => None,
         },
-        text_color: TEXT,
+        text_color: palette().text,
         border: Border::default().rounded(8),
         ..button::Style::default()
     }
@@ -71,14 +168,12 @@ pub fn chip(_theme: &Theme, status: button::Status) -> button::Style {
     button::Style {
         background: Some(
             match status {
-                button::Status::Hovered | button::Status::Pressed => {
-                    Color::from_rgb8(0x30, 0x30, 0x30)
-                }
-                _ => SELECTED,
+                button::Status::Hovered | button::Status::Pressed => palette().raised,
+                _ => palette().selected,
             }
             .into(),
         ),
-        text_color: TEXT,
+        text_color: palette().text,
         border: Border::default().rounded(10),
         ..button::Style::default()
     }
@@ -88,14 +183,14 @@ pub fn chip(_theme: &Theme, status: button::Status) -> button::Style {
 pub fn list_item(selected: bool) -> impl Fn(&Theme, button::Status) -> button::Style {
     move |_theme, status| button::Style {
         background: if selected {
-            Some(SELECTED.into())
+            Some(palette().selected.into())
         } else {
             match status {
-                button::Status::Hovered | button::Status::Pressed => Some(HOVER.into()),
+                button::Status::Hovered | button::Status::Pressed => Some(palette().hover.into()),
                 _ => None,
             }
         },
-        text_color: TEXT,
+        text_color: palette().text,
         border: Border::default().rounded(8),
         ..button::Style::default()
     }
@@ -103,7 +198,7 @@ pub fn list_item(selected: bool) -> impl Fn(&Theme, button::Status) -> button::S
 
 pub fn card(_theme: &Theme) -> container::Style {
     container::Style {
-        background: Some(CARD.into()),
+        background: Some(palette().selected.into()),
         border: Border::default().rounded(10),
         ..container::Style::default()
     }
@@ -111,33 +206,42 @@ pub fn card(_theme: &Theme) -> container::Style {
 
 pub fn search(_theme: &Theme, status: text_input::Status) -> text_input::Style {
     text_input::Style {
-        background: Background::Color(WINDOW),
+        background: Background::Color(palette().window),
         border: Border {
             color: if matches!(status, text_input::Status::Focused { .. }) {
-                FAINT
+                palette().faint
             } else {
-                SELECTED
+                palette().selected
             },
             width: 1.0,
             radius: 8.0.into(),
         },
-        icon: MUTED,
-        placeholder: FAINT,
-        value: TEXT,
-        selection: Color { a: 0.35, ..ACCENT },
+        icon: palette().muted,
+        placeholder: palette().faint,
+        value: palette().text,
+        selection: Color {
+            a: 0.35,
+            ..palette().accent
+        },
     }
 }
 
 /// The one filled button: the accent colour, for Send.
 pub fn primary(_theme: &Theme, status: button::Status) -> button::Style {
     let background = match status {
-        button::Status::Hovered | button::Status::Pressed => Color { a: 0.85, ..ACCENT },
-        button::Status::Disabled => Color { a: 0.4, ..ACCENT },
-        button::Status::Active => ACCENT,
+        button::Status::Hovered | button::Status::Pressed => Color {
+            a: 0.85,
+            ..palette().accent
+        },
+        button::Status::Disabled => Color {
+            a: 0.4,
+            ..palette().accent
+        },
+        button::Status::Active => palette().accent,
     };
     button::Style {
         background: Some(background.into()),
-        text_color: WINDOW,
+        text_color: palette().window,
         border: Border::default().rounded(8),
         ..button::Style::default()
     }
@@ -149,10 +253,13 @@ pub fn bare_input(_theme: &Theme, _status: text_input::Status) -> text_input::St
     text_input::Style {
         background: Background::Color(Color::TRANSPARENT),
         border: Border::default(),
-        icon: MUTED,
-        placeholder: FAINT,
-        value: TEXT,
-        selection: Color { a: 0.35, ..ACCENT },
+        icon: palette().muted,
+        placeholder: palette().faint,
+        value: palette().text,
+        selection: Color {
+            a: 0.35,
+            ..palette().accent
+        },
     }
 }
 
@@ -160,15 +267,18 @@ pub fn bare_editor(_theme: &Theme, _status: text_editor::Status) -> text_editor:
     text_editor::Style {
         background: Background::Color(Color::TRANSPARENT),
         border: Border::default(),
-        placeholder: FAINT,
-        value: TEXT,
-        selection: Color { a: 0.35, ..ACCENT },
+        placeholder: palette().faint,
+        value: palette().text,
+        selection: Color {
+            a: 0.35,
+            ..palette().accent
+        },
     }
 }
 
 pub fn divider(_theme: &Theme) -> rule::Style {
     rule::Style {
-        color: SELECTED,
+        color: palette().selected,
         radius: 0.0.into(),
         fill_mode: rule::FillMode::Full,
         snap: true,

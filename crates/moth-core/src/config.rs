@@ -28,6 +28,8 @@ pub enum ConfigError {
         path: PathBuf,
         source: toml::de::Error,
     },
+    #[error("theme.{field}: \"{value}\" is not a colour like \"#3ec6ff\"")]
+    Colour { field: String, value: String },
     #[error("account \"{0}\" is defined more than once")]
     DuplicateAccount(String),
     #[error("password command for account \"{account}\" failed: {reason}")]
@@ -39,8 +41,67 @@ pub enum ConfigError {
 pub struct Config {
     #[serde(default)]
     pub settings: Settings,
+    #[serde(default)]
+    pub theme: Theme,
     #[serde(default, rename = "account")]
     pub accounts: Vec<Account>,
+}
+
+/// Colours, as `#rrggbb` (the `#` is optional). Everything left out keeps
+/// Moth's own look; the shades in between (hover, selection) are mixed from
+/// `surface` and `text`.
+#[derive(Debug, Clone, Default, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct Theme {
+    /// Behind everything: the sidebar and around the panels.
+    pub background: Option<String>,
+    /// The panels mail is shown on.
+    pub surface: Option<String>,
+    pub text: Option<String>,
+    /// Secondary text: senders' addresses, read subjects, icons.
+    pub muted: Option<String>,
+    /// The quietest text: dates, hints.
+    pub faint: Option<String>,
+    /// Unread dots, the active folder, links, Send.
+    pub accent: Option<String>,
+    pub error: Option<String>,
+}
+
+impl Theme {
+    /// Fails on the first colour that is not `#rrggbb`.
+    fn check(&self) -> Result<(), ConfigError> {
+        let single = [
+            ("background", &self.background),
+            ("surface", &self.surface),
+            ("text", &self.text),
+            ("muted", &self.muted),
+            ("faint", &self.faint),
+            ("accent", &self.accent),
+            ("error", &self.error),
+        ];
+        for (field, value) in single
+            .into_iter()
+            .filter_map(|(f, v)| v.as_ref().map(|v| (f, v)))
+        {
+            if parse_colour(value).is_none() {
+                return Err(ConfigError::Colour {
+                    field: field.into(),
+                    value: value.clone(),
+                });
+            }
+        }
+        Ok(())
+    }
+}
+
+/// `#rrggbb` or `rrggbb` as RGB.
+pub fn parse_colour(text: &str) -> Option<[u8; 3]> {
+    let hex = text.trim().trim_start_matches('#');
+    if hex.len() != 6 || !hex.chars().all(|c| c.is_ascii_hexdigit()) {
+        return None;
+    }
+    let byte = |i: usize| u8::from_str_radix(&hex[i..i + 2], 16).ok();
+    Some([byte(0)?, byte(2)?, byte(4)?])
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -178,6 +239,7 @@ impl Config {
 
     fn parse(text: &str) -> Result<Self, ParseFailure> {
         let config: Config = toml::from_str(text).map_err(ParseFailure::Toml)?;
+        config.theme.check().map_err(ParseFailure::Invalid)?;
         for (i, account) in config.accounts.iter().enumerate() {
             if config.accounts[..i].iter().any(|a| a.name == account.name) {
                 return Err(ParseFailure::Invalid(ConfigError::DuplicateAccount(
@@ -189,6 +251,7 @@ impl Config {
     }
 }
 
+#[derive(Debug)]
 enum ParseFailure {
     Toml(toml::de::Error),
     Invalid(ConfigError),
@@ -218,6 +281,22 @@ mod tests {
         smtp = { host = "mail.example.ch", port = 465 }
         folders = { trash = "Trash", sent = "Sent" }
     "#;
+
+    #[test]
+    fn theme_colours_are_checked() {
+        let config =
+            Config::parse("[theme]\nbackground = \"#181a1f\"\naccent = \"78baFF\"\n").unwrap();
+        assert_eq!(config.theme.accent.as_deref(), Some("78baFF"));
+        assert_eq!(parse_colour("#78baFF"), Some([0x78, 0xba, 0xff]));
+        assert!(matches!(
+            Config::parse("[theme]\ntext = \"white\"\n"),
+            Err(ParseFailure::Invalid(ConfigError::Colour { .. }))
+        ));
+        assert!(matches!(
+            Config::parse("[theme]\naccent = \"#123\"\n"),
+            Err(ParseFailure::Invalid(ConfigError::Colour { .. }))
+        ));
+    }
 
     #[test]
     fn parses_example() {

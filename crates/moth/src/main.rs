@@ -52,8 +52,8 @@ fn main() -> iced::Result {
         .subscription(Moth::subscription)
         .theme(Theme::Dark)
         .style(|_state, _theme| iced::theme::Style {
-            background_color: style::WINDOW,
-            text_color: style::TEXT,
+            background_color: style::palette().window,
+            text_color: style::text_color(),
         })
         .default_font(style::BODY)
         .run()
@@ -269,6 +269,9 @@ impl Moth {
                 None
             }
         };
+        if let Some(config) = &config {
+            style::init(style::Palette::from_theme(&config.theme));
+        }
         let config = config.filter(|c| !c.accounts.is_empty());
 
         let Some(config) = config else {
@@ -1280,7 +1283,7 @@ impl Moth {
                     .size(20)
                     .font(style::display(Weight::Bold)),
                 space::horizontal(),
-                icon_button(Icon::Compose, style::MUTED, Msg::Compose),
+                icon_button(Icon::Compose, style::muted(), Msg::Compose),
             ]
             .height(TOP_BAR)
             .align_y(Alignment::Center)
@@ -1292,7 +1295,11 @@ impl Moth {
         let searching = self.search.as_ref().is_some_and(|q| !q.is_empty());
         let folders = row(Folder::SIDEBAR.map(|folder| {
             let active = !searching && folder == self.folder;
-            let color = if active { style::ACCENT } else { style::MUTED };
+            let color = if active {
+                style::accent()
+            } else {
+                style::muted()
+            };
             icon_button(folder_icon(folder), color, Msg::Folder(folder))
         }))
         .spacing(10);
@@ -1313,7 +1320,7 @@ impl Moth {
         }
 
         if let Some(status) = &self.status {
-            sidebar = sidebar.push(text(status).size(12).color(style::FAINT));
+            sidebar = sidebar.push(text(status).size(12).color(style::faint()));
         }
 
         let list = self.visible();
@@ -1327,7 +1334,7 @@ impl Moth {
                     },
                 )
                 .size(13)
-                .color(style::FAINT),
+                .color(style::faint()),
             )
             .padding([12, 8])
             .height(Length::Fill)
@@ -1370,24 +1377,29 @@ impl Moth {
             .width(6)
             .height(6)
             .style(move |_theme: &Theme| container::Style {
-                background: (!message.seen).then_some(style::ACCENT.into()),
+                background: (!message.seen).then_some(style::accent().into()),
                 border: iced::Border::default().rounded(3),
                 ..container::Style::default()
             });
-        // A draft is from you: show who it is for, and mark it.
+        // Mail you wrote is about who it is for: show them, and mark drafts.
         let draft = message.folder == Folder::Drafts;
-        let who = if draft {
-            match message.to.first() {
-                Some(to) => format!("To {}", to.display()),
-                None => "No recipient".into(),
-            }
+        let outgoing = draft || message.folder == Folder::Sent;
+        let person = if outgoing {
+            message.to.first()
         } else {
-            message.from.display().to_owned()
+            Some(&message.from)
+        };
+        let who = match (outgoing, person) {
+            (true, Some(to)) => format!("To {}", to.display()),
+            (true, None) => "No recipient".into(),
+            (false, _) => message.from.display().to_owned(),
         };
         let when = if draft {
-            text("Draft").size(12).color(style::ACCENT)
+            text("Draft").size(12).color(style::accent())
         } else {
-            text(format_date(message.date)).size(12).color(style::FAINT)
+            text(format_date(message.date))
+                .size(12)
+                .color(style::faint())
         };
         let content = column![
             row![
@@ -1397,9 +1409,9 @@ impl Moth {
             .spacing(8)
             .align_y(Alignment::Center),
             one_line(text(&message.subject).size(13).color(if message.seen {
-                style::MUTED
+                style::muted()
             } else {
-                style::TEXT
+                style::text_color()
             })),
         ]
         .spacing(2);
@@ -1414,7 +1426,11 @@ impl Moth {
 
     fn profile_button(&self, i: usize) -> Element<'_, Msg> {
         let active = i == self.profile;
-        let color = if active { style::TEXT } else { style::FAINT };
+        let color = if active {
+            style::text_color()
+        } else {
+            style::faint()
+        };
         let label: Element<'_, Msg> = match i {
             0 => Icon::All.view(16.0, color).into(),
             i => text(initial(&self.accounts[i - 1]))
@@ -1454,13 +1470,17 @@ impl Moth {
                 space::horizontal(),
                 action(
                     Icon::Flag,
-                    if flagged { style::ACCENT } else { style::MUTED },
+                    if flagged {
+                        style::accent()
+                    } else {
+                        style::muted()
+                    },
                     Msg::ToggleFlag
                 ),
-                action(Icon::Reply, style::MUTED, Msg::Reply),
-                action(Icon::ReplyAll, style::MUTED, Msg::ReplyAll),
-                action(Icon::Forward, style::MUTED, Msg::Forward),
-                action(Icon::Trash, style::MUTED, Msg::Delete),
+                action(Icon::Reply, style::muted(), Msg::Reply),
+                action(Icon::ReplyAll, style::muted(), Msg::ReplyAll),
+                action(Icon::Forward, style::muted(), Msg::Forward),
+                action(Icon::Trash, style::muted(), Msg::Delete),
             ]
             .spacing(4)
             .height(TOP_BAR)
@@ -1477,13 +1497,13 @@ impl Moth {
         let expand = || {
             row![
                 space::horizontal(),
-                icon_button(Icon::Expand, style::FAINT, Msg::ToggleExpand)
+                icon_button(Icon::Expand, style::faint(), Msg::ToggleExpand)
             ]
         };
         let Some(message) = self.selected() else {
             return container(column![
                 expand(),
-                container(text("No message selected").color(style::FAINT)).center(Length::Fill)
+                container(text("No message selected").color(style::faint())).center(Length::Fill)
             ])
             .padding(10)
             .width(Length::Fill)
@@ -1525,7 +1545,7 @@ impl Moth {
                         text(format!("More from {}", message.from.display()))
                             .size(12)
                             .font(style::text(Weight::Semibold))
-                            .color(style::FAINT),
+                            .color(style::faint()),
                     )
                     .padding([4, 28]),
                 );
@@ -1660,20 +1680,31 @@ fn message_view(message: &Message, subject_size: f32) -> Element<'_, Msg> {
                 style::text(Weight::Bold)
             }),
         row![
-            text(message.from.display())
-                .size(13)
-                .font(style::text(Weight::Semibold))
-                .color(style::MUTED)
-                .wrapping(text::Wrapping::None),
-            one_line(text(&message.from.email).size(13).color(style::FAINT)),
+            column![
+                row![
+                    text(message.from.display())
+                        .size(13)
+                        .font(style::text(Weight::Semibold))
+                        .wrapping(text::Wrapping::None),
+                    one_line(text(&message.from.email).size(13).color(style::faint())),
+                ]
+                .spacing(8),
+                one_line(
+                    text(recipients_line(message))
+                        .size(12)
+                        .color(style::faint())
+                ),
+            ]
+            .spacing(2),
             text(format_date(message.date))
                 .size(13)
-                .color(style::FAINT)
+                .color(style::faint())
                 .wrapping(text::Wrapping::None),
         ]
-        .spacing(8),
+        .spacing(12)
+        .align_y(Alignment::Center),
     ]
-    .spacing(12);
+    .spacing(16);
     let page = if message.attachments.is_empty() {
         page
     } else {
@@ -1681,8 +1712,8 @@ fn message_view(message: &Message, subject_size: f32) -> Element<'_, Msg> {
             row(message.attachments.iter().map(|name| {
                 button(
                     row![
-                        Icon::Attach.view(12.0, style::MUTED),
-                        text(name).size(12).color(style::TEXT),
+                        Icon::Attach.view(12.0, style::muted()),
+                        text(name).size(12).color(style::text_color()),
                     ]
                     .spacing(6)
                     .align_y(Alignment::Center),
@@ -1700,15 +1731,32 @@ fn message_view(message: &Message, subject_size: f32) -> Element<'_, Msg> {
     page.push(body_view(&message.body)).into()
 }
 
+/// "to Zoe, Luca and 3 more": who else got this mail, by first name.
+fn recipients_line(message: &Message) -> String {
+    let names: Vec<&str> = message
+        .to
+        .iter()
+        .chain(&message.cc)
+        .map(|a| a.display().split_whitespace().next().unwrap_or(&a.email))
+        .collect();
+    match names.as_slice() {
+        [] => String::new(),
+        [one] => format!("to {one}"),
+        [a, b] => format!("to {a} and {b}"),
+        [a, b, rest @ ..] => format!("to {a}, {b} and {} more", rest.len()),
+    }
+}
+
 /// The body as text, with web and mail addresses as links.
 fn body_view(body: &str) -> Element<'_, Msg> {
     let spans: Vec<_> = links::split(body)
         .into_iter()
         .map(|piece| match piece {
             links::Piece::Text(t) => span(t),
-            links::Piece::Link { text, target } => {
-                span(text).color(style::ACCENT).underline(true).link(target)
-            }
+            links::Piece::Link { text, target } => span(text)
+                .color(style::accent())
+                .underline(true)
+                .link(target),
         })
         .collect();
     rich_text(spans)
