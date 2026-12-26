@@ -1172,13 +1172,20 @@ impl Moth {
     }
 
     fn key(&mut self, event: keyboard::Event) -> Task<Msg> {
-        let keyboard::Event::KeyPressed { key, modifiers, .. } = event else {
+        // Match what the key types, not the key itself: on a Swiss keyboard
+        // `/` is Shift+7 and `[` is Option+5.
+        let keyboard::Event::KeyPressed {
+            modified_key,
+            modifiers,
+            ..
+        } = event
+        else {
             return Task::none();
         };
-        if modifiers.command() || modifiers.alt() {
+        if modifiers.command() || modifiers.control() {
             return Task::none();
         }
-        let msg = match key.as_ref() {
+        let msg = match modified_key.as_ref() {
             Key::Named(Named::Escape) if self.search.is_some() => Msg::SearchEnd,
             Key::Named(Named::Enter) => match self.selected {
                 Some(id) if self.is_draft(id) => Msg::Open(id),
@@ -1891,6 +1898,28 @@ mod tests {
         moth.reload();
         moth.select_first();
         moth
+    }
+
+    #[test]
+    fn shortcuts_follow_the_typed_character() {
+        use iced::keyboard::{Location, Modifiers, key::Physical};
+        let mut moth = moth_with_store();
+        // Swiss layout: Shift+7 types "/".
+        let press = |key: &str, typed: &str, modifiers| keyboard::Event::KeyPressed {
+            key: Key::Character(key.into()),
+            modified_key: Key::Character(typed.into()),
+            physical_key: Physical::Unidentified(iced::keyboard::key::NativeCode::Unidentified),
+            location: Location::Standard,
+            modifiers,
+            text: Some(typed.into()),
+            repeat: false,
+        };
+        let _ = moth.key(press("7", "/", Modifiers::SHIFT));
+        assert_eq!(moth.search.as_deref(), Some(""));
+        // Cmd+/ is not a shortcut.
+        moth.search = None;
+        let _ = moth.key(press("/", "/", Modifiers::COMMAND));
+        assert!(moth.search.is_none());
     }
 
     #[test]
