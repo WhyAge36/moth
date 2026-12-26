@@ -152,6 +152,8 @@ struct ViewState {
     last_open: Option<Instant>,
     /// Since when a sync has been running without a pause.
     syncing_since: Option<Instant>,
+    /// Compose windows whose discard button was pressed once, and when.
+    discard_armed: HashMap<window::Id, Instant>,
     /// The list row under the pointer, so its faded edge matches.
     hovered: Option<MessageId>,
     /// How far the mail list is scrolled, and how tall it shows, once known.
@@ -255,6 +257,9 @@ enum Msg {
     FileDropped(window::Id, std::path::PathBuf),
     /// Close the compose window without saving, and delete its saved draft.
     DiscardDraft(window::Id),
+    /// The discard button: discards at once when nothing would be lost,
+    /// else on a second press.
+    DiscardPressed(window::Id),
     DraftSaved(String, Result<(), String>),
     /// Take the nth address suggestion in this compose window.
     ComposerComplete(window::Id, usize),
@@ -974,6 +979,17 @@ impl Moth {
                     iced::widget::operation::move_cursor_to_end(field),
                 ]);
             }
+            Msg::DiscardPressed(id) => {
+                let Some(c) = self.composers.get(&id) else {
+                    return Task::none();
+                };
+                let nothing_to_lose = c.unsaved().is_none() && c.source.is_none();
+                if nothing_to_lose || self.discard_armed(id) {
+                    self.view.discard_armed.remove(&id);
+                    return self.update(Msg::DiscardDraft(id));
+                }
+                self.view.discard_armed.insert(id, Instant::now());
+            }
             Msg::ListScrolled(viewport) => {
                 self.view.list_offset = viewport.absolute_offset().y;
                 let first = self.view.list_height.is_none();
@@ -992,6 +1008,9 @@ impl Moth {
             }
             Msg::Frame(at) => {
                 self.now = at;
+                self.view
+                    .discard_armed
+                    .retain(|_, armed| at.saturating_duration_since(*armed) < DISCARD_CONFIRM);
                 if self.syncing == 0 {
                     self.view.syncing_since = None;
                 } else {
@@ -1511,7 +1530,10 @@ impl Moth {
             .map(|account| Subscription::run_with(Watched(account.clone()), watch))
             .collect();
         // Frames only while something animates, so Moth idles otherwise.
-        let animating = self.toast.is_some() || self.syncing > 0 || self.opened_at.is_some();
+        let animating = self.toast.is_some()
+            || self.syncing > 0
+            || self.opened_at.is_some()
+            || !self.view.discard_armed.is_empty();
         let frames = if animating {
             window::frames().map(Msg::Frame)
         } else {
@@ -1542,9 +1564,42 @@ impl Moth {
         ]))
     }
 
+    /// How a sending account appears in compose: the real name, or the
+    /// address when there is no name or several accounts share it. Demo
+    /// mode has only the account's name.
+    fn sender_label(&self, account: &str) -> String {
+        let Some(config) = self.configs.iter().find(|a| a.name == account) else {
+            return account.to_owned();
+        };
+        let name = config.real_name.as_deref().map(str::trim);
+        let shared = |n: &str| {
+            self.configs
+                .iter()
+                .filter(|a| a.real_name.as_deref().map(str::trim) == Some(n))
+                .count()
+                > 1
+        };
+        match name {
+            Some(n) if !n.is_empty() && !shared(n) => n.to_owned(),
+            _ => config.address.clone(),
+        }
+    }
+
+    /// Discard was pressed in this compose window moments ago.
+    fn discard_armed(&self, id: window::Id) -> bool {
+        self.view
+            .discard_armed
+            .get(&id)
+            .is_some_and(|at| self.clock().saturating_duration_since(*at) < DISCARD_CONFIRM)
+    }
+
     fn view(&self, id: window::Id) -> Element<'_, Msg> {
         if let Some(composer) = self.composers.get(&id) {
-            return composer.view(id, self.configs.len() > 1, &self.contacts);
+            let look = compose::Look {
+                from: self.sender_label(&composer.draft.account),
+                discard_armed: self.discard_armed(id),
+            };
+            return composer.view(id, self.configs.len() > 1, &self.contacts, look);
         }
         self.main_view()
     }
@@ -2040,7 +2095,7 @@ const LIST_ID: &str = "list";
 /// The widest a sheet of paper in the reader gets; wider windows frame it.
 const SHEET_WIDTH: f32 = 760.0;
 /// The widest the text on a sheet runs, for comfortable lines.
-const TEXT_WIDTH: f32 = 640.0;
+pub(crate) const TEXT_WIDTH: f32 = 640.0;
 /// Space between a sheet's edge and its text, at the least.
 const SHEET_PADDING: f32 = 48.0;
 
@@ -2056,6 +2111,9 @@ const SHADOW_ROOM: f32 = 14.0;
 
 /// How long opening a mail animates.
 const OPEN_TIME: Duration = Duration::from_millis(320);
+
+/// How long the discard button waits for its second press.
+const DISCARD_CONFIRM: Duration = Duration::from_secs(2);
 
 /// A mail opened sooner than this after the previous one shows at once.
 const OPEN_SKIP: Duration = Duration::from_millis(250);
@@ -2718,6 +2776,26 @@ mod tests {
         moth.search = None;
         let _ = moth.key(press("/", "/", Modifiers::COMMAND));
         assert!(moth.search.is_none());
+    }
+
+    #[test]
+    fn discarding_written_mail_takes_two_presses() {
+        let mut moth = moth_with_store();
+        let empty = window::Id::unique();
+        moth.composers
+            .insert(empty, Composer::new(Draft::new("iCloud")));
+        let _ = moth.update(Msg::DiscardPressed(empty));
+        assert!(moth.composers[&empty].done, "nothing to lose: at once");
+
+        let written = window::Id::unique();
+        let mut c = Composer::new(Draft::new("iCloud"));
+        c.edit(Field::Subject("Hi".into()));
+        moth.composers.insert(written, c);
+        let _ = moth.update(Msg::DiscardPressed(written));
+        assert!(!moth.composers[&written].done);
+        assert!(moth.discard_armed(written));
+        let _ = moth.update(Msg::DiscardPressed(written));
+        assert!(moth.composers[&written].done);
     }
 
     #[test]

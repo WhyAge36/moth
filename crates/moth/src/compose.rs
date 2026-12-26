@@ -34,6 +34,14 @@ pub struct Composer {
     completing: Option<Recipients>,
 }
 
+/// What the compose window shows that the main window knows.
+pub struct Look {
+    /// The sending account as people see it: the real name or address.
+    pub from: String,
+    /// Discard was pressed once and waits for a second press.
+    pub discard_armed: bool,
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Recipients {
     To,
@@ -181,12 +189,15 @@ impl Composer {
         id: window::Id,
         can_switch_account: bool,
         contacts: &'a [Address],
+        look: Look,
     ) -> Element<'a, Msg> {
         let from = button(
-            text(format!("From {}", self.draft.account))
-                .size(13)
-                .font(style::text(Weight::Semibold))
-                .color(style::muted()),
+            iced::widget::rich_text::<(), _, _, _>([
+                iced::widget::span("From  "),
+                iced::widget::span(look.from).font(style::text(Weight::Semibold)),
+            ])
+            .size(13)
+            .color(style::muted()),
         )
         .padding([4, 8])
         .style(style::ghost)
@@ -212,13 +223,32 @@ impl Composer {
             .style(style::ghost)
             .on_press(Msg::ComposerAttach(id));
 
-        let discard = button(Icon::Trash.view(16.0, style::muted()))
+        // Throwing a mail away asks for a second press.
+        let discard: Element<'a, Msg> = if look.discard_armed {
+            button(
+                row![
+                    Icon::Trash.view(16.0, style::error()),
+                    text("Press again to discard")
+                        .size(12)
+                        .color(style::error()),
+                ]
+                .spacing(6)
+                .align_y(Alignment::Center),
+            )
             .padding(6)
             .style(style::ghost)
-            .on_press(Msg::DiscardDraft(id));
+            .on_press(Msg::DiscardPressed(id))
+            .into()
+        } else {
+            button(Icon::Trash.view(16.0, style::muted()))
+                .padding(6)
+                .style(style::ghost)
+                .on_press(Msg::DiscardPressed(id))
+                .into()
+        };
 
         let top = mouse_area(
-            row![from, space::horizontal(), discard, attach, send]
+            row![discard, from, space::horizontal(), attach, send]
                 .spacing(6)
                 .height(crate::TOP_BAR)
                 .align_y(Alignment::Center),
@@ -228,7 +258,7 @@ impl Composer {
         let line =
             |label: &'static str, value: &str, key: &'static str, on: fn(String) -> Field| {
                 row![
-                    text(label).size(13).color(style::faint()).width(64),
+                    text(label).size(13).color(style::muted()).width(64),
                     text_input("", value)
                         .id(field_id(id, key))
                         .on_input(move |v| Msg::ComposerEdit(id, on(v)))
@@ -242,7 +272,7 @@ impl Composer {
         let mut to_row = line("To", &self.draft.to, "to", Field::To);
         if !self.show_cc {
             to_row = to_row.push(
-                button(text("Cc").size(12).color(style::faint()))
+                button(text("Cc").size(12).color(style::muted()))
                     .padding([2, 6])
                     .style(style::ghost)
                     .on_press(Msg::ComposerShowCc(id)),
@@ -258,11 +288,11 @@ impl Composer {
                     text(c.display().to_owned())
                         .size(13)
                         .font(style::text(Weight::Semibold)),
-                    text(c.email.clone()).size(13).color(style::faint()),
+                    text(c.email.clone()).size(13).color(style::muted()),
                     space::horizontal(),
                     text(if i == 0 { "Tab" } else { "" })
                         .size(11)
-                        .color(style::faint()),
+                        .color(style::muted()),
                 ]
                 .spacing(8)
                 .align_y(Alignment::Center);
@@ -315,8 +345,8 @@ impl Composer {
                 }
             })
             .height(Length::Fill)
-            .size(15)
-            .line_height(1.5)
+            .size(16)
+            .line_height(1.6)
             .padding([16, 0])
             .style(style::bare_editor);
 
@@ -331,7 +361,7 @@ impl Composer {
                 ));
             }
             if self.loading_attachments {
-                chips = chips.push(text("Loading attachments").size(12).color(style::faint()));
+                chips = chips.push(text("Loading attachments").size(12).color(style::muted()));
             }
             sheet = sheet.push(
                 container(chips.wrap().vertical_spacing(6))
@@ -344,9 +374,11 @@ impl Composer {
         if let Some(error) = &self.error {
             sheet = sheet.push(text(error).size(12).color(style::error()));
         }
-        let sheet = container(sheet)
+        // Written in a column as wide as the reader's, so lines break where
+        // they will be read.
+        let sheet = container(container(sheet).max_width(crate::TEXT_WIDTH))
             .padding(iced::Padding::new(20.0).top(8).bottom(12))
-            .width(Length::Fill)
+            .center_x(Length::Fill)
             .height(Length::Fill)
             .style(style::pane);
 
@@ -364,7 +396,7 @@ pub fn attachment_chip<'a>(name: &str, size: usize, remove: Option<Msg>) -> Elem
     let mut chip = row![
         Icon::Attach.view(12.0, style::muted()),
         text(name.to_owned()).size(12).color(style::text_color()),
-        text(human_size(size)).size(12).color(style::faint()),
+        text(human_size(size)).size(12).color(style::muted()),
     ]
     .spacing(6)
     .align_y(Alignment::Center);
