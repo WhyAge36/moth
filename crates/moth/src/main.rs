@@ -152,6 +152,11 @@ struct ViewState {
     last_open: Option<Instant>,
     /// Since when a sync has been running without a pause.
     syncing_since: Option<Instant>,
+    /// The list row under the pointer, so its faded edge matches.
+    hovered: Option<MessageId>,
+    /// How far the mail list is scrolled, and how tall it shows, once known.
+    list_offset: f32,
+    list_height: Option<f32>,
 }
 
 impl ViewState {
@@ -255,6 +260,10 @@ enum Msg {
     ComposerComplete(window::Id, usize),
     /// An animation frame (only subscribed to while something moves).
     Frame(Instant),
+    /// The mail list scrolled or changed size.
+    ListScrolled(scrollable::Viewport),
+    /// The pointer entered (`true`) or left a row of the mail list.
+    HoverRow(MessageId, bool),
     /// Mark the selected mail unread, or read again.
     ToggleSeen,
     /// Bring the last deleted mail back from the bin.
@@ -853,9 +862,33 @@ impl Moth {
             return Task::batch([
                 task,
                 operation::snap_to(READER_ID, scrollable::RelativeOffset::START),
+                self.reveal_selection(),
             ]);
         }
         task
+    }
+
+    /// Scrolls the mail list just enough to show the selected row.
+    fn reveal_selection(&mut self) -> Task<Msg> {
+        let Some(index) = self
+            .selected
+            .and_then(|id| self.visible().iter().position(|m| m.id == id))
+        else {
+            return Task::none();
+        };
+        let offset = self.view.list_offset;
+        let to = list_offset_showing(index, offset, self.view.list_height);
+        if to == offset {
+            return Task::none();
+        }
+        self.view.list_offset = to;
+        operation::scroll_to(
+            LIST_ID,
+            scrollable::AbsoluteOffset {
+                x: None,
+                y: Some(to),
+            },
+        )
     }
 
     fn handle(&mut self, msg: Msg) -> Task<Msg> {
@@ -932,6 +965,22 @@ impl Moth {
                     iced::widget::operation::focus(field.clone()),
                     iced::widget::operation::move_cursor_to_end(field),
                 ]);
+            }
+            Msg::ListScrolled(viewport) => {
+                self.view.list_offset = viewport.absolute_offset().y;
+                let first = self.view.list_height.is_none();
+                self.view.list_height = Some(viewport.bounds().height);
+                // A selection made before the list was measured.
+                if first {
+                    return self.reveal_selection();
+                }
+            }
+            Msg::HoverRow(id, inside) => {
+                if inside {
+                    self.view.hovered = Some(id);
+                } else if self.view.hovered == Some(id) {
+                    self.view.hovered = None;
+                }
             }
             Msg::Frame(at) => {
                 self.now = at;
@@ -1510,11 +1559,31 @@ impl Moth {
     }
 
     fn sidebar(&self) -> Element<'_, Msg> {
+        let searching = self.search.as_ref().is_some_and(|q| !q.is_empty());
+        // Outside the inbox, the folder's name follows the profile's, on
+        // the same baseline: "All  Sent".
+        let folder = match self.folder {
+            _ if searching => None,
+            Folder::Inbox => None,
+            Folder::Sent | Folder::Drafts => Some("Sent"),
+            Folder::Flagged => Some("Flagged"),
+            Folder::Trash => Some("Bin"),
+        };
+        let mut title: Vec<text::Span<'_, ()>> = vec![
+            span(self.profile_name())
+                .font(style::display(Weight::Bold))
+                .color(style::text_color()),
+        ];
+        if let Some(folder) = folder {
+            title.push(
+                span(format!("  {folder}"))
+                    .font(style::display(Weight::Semibold))
+                    .color(style::muted()),
+            );
+        }
         let header = mouse_area(
             row![
-                text(self.profile_name())
-                    .size(20)
-                    .font(style::display(Weight::Bold)),
+                rich_text(title).size(20).wrapping(text::Wrapping::None),
                 self.sync_pulse(),
                 space::horizontal(),
                 icon_button(Icon::Compose, style::muted(), Msg::Compose),
@@ -1522,12 +1591,11 @@ impl Moth {
             .spacing(10)
             .height(TOP_BAR)
             .align_y(Alignment::Center)
-            .padding([0, 4]),
+            .padding(iced::Padding::new(0.0).left(EDGE).right(4)),
         )
         .on_press(Msg::DragWindow(self.main_window))
         .on_scroll(Msg::Swipe);
 
-        let searching = self.search.as_ref().is_some_and(|q| !q.is_empty());
         let folders = row(Folder::SIDEBAR.map(|folder| {
             let active = !searching && folder == self.folder;
             let color = if active {
@@ -1543,19 +1611,26 @@ impl Moth {
         let mut sidebar = column![header, folders].spacing(10);
 
         if let Some(query) = &self.search {
+            // The typed text lines up with the list's.
             sidebar = sidebar.push(
-                text_input("Search", query)
-                    .id(SEARCH_ID)
-                    .on_input(Msg::SearchChanged)
-                    .on_submit(Msg::SearchSubmit)
-                    .padding([6, 10])
-                    .size(14)
-                    .style(style::search),
+                container(
+                    text_input("Search", query)
+                        .id(SEARCH_ID)
+                        .on_input(Msg::SearchChanged)
+                        .on_submit(Msg::SearchSubmit)
+                        .padding([6.0, 10.0])
+                        .size(14)
+                        .style(style::search),
+                )
+                .padding([0.0, EDGE - 10.0]),
             );
         }
 
         if let Some(status) = &self.status {
-            sidebar = sidebar.push(text(status).size(12).color(style::faint()));
+            sidebar = sidebar.push(
+                container(text(status).size(12).color(style::muted()))
+                    .padding(iced::Padding::new(0.0).left(EDGE).right(4)),
+            );
         }
 
         let list = self.visible();
@@ -1569,15 +1644,17 @@ impl Moth {
                     },
                 )
                 .size(13)
-                .color(style::faint()),
+                .color(style::muted()),
             )
-            .padding([12, 8])
+            .padding(iced::Padding::new(12.0).left(EDGE))
             .height(Length::Fill)
             .into()
         } else {
             scrollable(
-                Column::with_children(list.into_iter().map(|m| self.list_item(m))).spacing(2),
+                Column::with_children(list.into_iter().map(|m| self.list_item(m))).spacing(ROW_GAP),
             )
+            .id(LIST_ID)
+            .on_scroll(Msg::ListScrolled)
             .direction(scrollable::Direction::Vertical(
                 scrollable::Scrollbar::hidden(),
             ))
@@ -1602,61 +1679,89 @@ impl Moth {
     }
 
     fn list_item<'a>(&self, message: &'a Message) -> Element<'a, Msg> {
-        let selected = self.selected == Some(message.id);
+        let id = message.id;
+        let selected = self.selected == Some(id);
+        // The unread dot is the main signal; the weight only seconds it.
         let sender_font = style::text(if message.seen {
-            Weight::Semibold
+            Weight::Medium
         } else {
-            Weight::Bold
+            Weight::Semibold
         });
-        let dot = container(space())
-            .width(6)
-            .height(6)
-            .style(move |_theme: &Theme| container::Style {
-                background: (!message.seen).then_some(style::accent().into()),
-                border: iced::Border::default().rounded(3),
-                ..container::Style::default()
-            });
+        // The dot hangs in the row's left margin, so read and unread text
+        // start at the same edge.
+        let dot = container(
+            container(space())
+                .width(6)
+                .height(6)
+                .style(move |_theme: &Theme| container::Style {
+                    background: (!message.seen).then_some(style::accent().into()),
+                    border: iced::Border::default().rounded(3),
+                    ..container::Style::default()
+                }),
+        )
+        .center_x(EDGE)
+        .center_y(Length::Shrink);
         // Mail you wrote is about who it is for: show them, and mark drafts.
         let draft = message.folder == Folder::Drafts;
         let outgoing = draft || message.folder == Folder::Sent;
-        let person = if outgoing {
-            message.to.first()
+        let who = if outgoing {
+            match message.to.first() {
+                Some(to) => format!("To {}", recipient_name(to)),
+                None => "No recipient".into(),
+            }
         } else {
-            Some(&message.from)
-        };
-        let who = match (outgoing, person) {
-            (true, Some(to)) => format!("To {}", to.display()),
-            (true, None) => "No recipient".into(),
-            (false, _) => message.from.display().to_owned(),
+            message.from.display().to_owned()
         };
         let when = if draft {
             text("Draft").size(12).color(style::accent())
         } else {
             text(format_date(message.date))
                 .size(12)
-                .color(style::faint())
+                .color(style::muted())
+        };
+        // Long names and subjects fade out into the row instead of being
+        // cut through a letter.
+        let background = if selected {
+            style::palette().selected
+        } else if self.view.hovered == Some(id) {
+            style::palette().hover
+        } else {
+            style::palette().window
+        };
+        let subject = if message.subject.trim().is_empty() {
+            text("No subject")
+                .size(13)
+                .font(italic(Weight::Normal))
+                .color(style::muted())
+        } else {
+            text(&message.subject).size(13).color(if message.seen {
+                style::muted()
+            } else {
+                style::text_color()
+            })
         };
         let content = column![
             row![
-                one_line(text(who).size(14).font(sender_font)),
+                faded(text(who).size(14).font(sender_font), background),
                 when.wrapping(text::Wrapping::None),
             ]
             .spacing(8)
             .align_y(Alignment::Center),
-            one_line(text(&message.subject).size(13).color(if message.seen {
-                style::muted()
-            } else {
-                style::text_color()
-            })),
+            faded(subject, background),
         ]
         .spacing(2);
 
-        button(row![dot, content].spacing(8).align_y(Alignment::Center))
-            .on_press(Msg::Open(message.id))
-            .padding([8, 10])
-            .width(Length::Fill)
-            .style(style::list_item(selected))
-            .into()
+        mouse_area(
+            button(container(row![dot, content].align_y(Alignment::Center)).center_y(Length::Fill))
+                .on_press(Msg::Open(id))
+                .padding(iced::Padding::new(0.0).right(10))
+                .height(ROW_HEIGHT)
+                .width(Length::Fill)
+                .style(style::list_item(selected)),
+        )
+        .on_enter(Msg::HoverRow(id, true))
+        .on_exit(Msg::HoverRow(id, false))
+        .into()
     }
 
     fn profile_button(&self, i: usize) -> Element<'_, Msg> {
@@ -1709,6 +1814,8 @@ impl Moth {
         let has_selection = self.selected.is_some();
         let flagged = self.selected().is_some_and(|m| m.flagged);
         let action = |icon, color, msg| {
+            // Nothing to act on: the icons rest, visibly unavailable.
+            let color = if has_selection { color } else { style::faint() };
             let b = button(icons::Icon::view(icon, 16.0, color))
                 .padding(5)
                 .style(style::ghost);
@@ -1910,6 +2017,15 @@ fn unique_path(dir: &std::path::Path, name: &str) -> std::path::PathBuf {
 
 /// How many of the sender's other mails the reader shows below the open one.
 const MORE_FROM: usize = 10;
+
+/// The sidebar's left edge for text (title, status, list), inside its
+/// container; the unread dot hangs in this margin.
+const EDGE: f32 = 14.0;
+/// Every row in the mail list is this tall, so its position is known.
+const ROW_HEIGHT: f32 = 56.0;
+const ROW_GAP: f32 = 2.0;
+/// The mail list's scrollable, to keep the selection in view.
+const LIST_ID: &str = "list";
 
 /// The widest a sheet of paper in the reader gets; wider windows frame it.
 const SHEET_WIDTH: f32 = 760.0;
@@ -2291,6 +2407,65 @@ fn spans(
         .collect()
 }
 
+/// The list offset that shows row `index` with the least scrolling, from
+/// `offset`. Before the list's height is known, only rows above the view
+/// are brought in.
+fn list_offset_showing(index: usize, offset: f32, height: Option<f32>) -> f32 {
+    let top = index as f32 * (ROW_HEIGHT + ROW_GAP);
+    let bottom = top + ROW_HEIGHT;
+    if top < offset {
+        top
+    } else if let Some(height) = height
+        && bottom > offset + height
+    {
+        (bottom - height).max(0.0)
+    } else {
+        offset
+    }
+}
+
+/// How far the faded end of a cut-off line reaches.
+const FADE: f32 = 24.0;
+
+/// A single line of text that takes the remaining width and, when too
+/// long, fades out into `background` over its last [`FADE`] points.
+fn faded<'a>(content: iced::widget::Text<'a>, background: iced::Color) -> Element<'a, Msg> {
+    let clear = iced::Color {
+        a: 0.0,
+        ..background
+    };
+    let fade = container(space())
+        .width(FADE)
+        .height(Length::Fill)
+        .style(move |_theme: &Theme| container::Style {
+            background: Some(iced::Background::Gradient(iced::Gradient::Linear(
+                iced::gradient::Linear::new(iced::Radians(std::f32::consts::FRAC_PI_2))
+                    .add_stop(0.0, clear)
+                    .add_stop(1.0, background),
+            ))),
+            ..container::Style::default()
+        });
+    iced::widget::stack![
+        container(content.wrapping(text::Wrapping::None))
+            .width(Length::Fill)
+            .clip(true),
+        container(fade)
+            .width(Length::Fill)
+            .height(Length::Fill)
+            .align_x(Alignment::End),
+    ]
+    .into()
+}
+
+/// Who a sent mail went to, briefly: the name, else the address's local
+/// part.
+fn recipient_name(to: &moth_core::model::Address) -> &str {
+    match to.name.as_deref().map(str::trim) {
+        Some(name) if !name.is_empty() => name,
+        _ => to.email.split('@').next().unwrap_or(&to.email),
+    }
+}
+
 /// A single line of text that takes the remaining width and is cut off at its
 /// edge instead of wrapping.
 fn one_line<'a>(text: iced::widget::Text<'a>) -> Element<'a, Msg> {
@@ -2523,6 +2698,22 @@ mod tests {
         moth.search = None;
         let _ = moth.key(press("/", "/", Modifiers::COMMAND));
         assert!(moth.search.is_none());
+    }
+
+    #[test]
+    fn list_scrolls_just_enough() {
+        let row = ROW_HEIGHT + ROW_GAP;
+        // In view: stays.
+        assert_eq!(list_offset_showing(2, 0.0, Some(500.0)), 0.0);
+        // Below: the row's bottom meets the view's.
+        assert_eq!(
+            list_offset_showing(10, 0.0, Some(500.0)),
+            10.0 * row + ROW_HEIGHT - 500.0
+        );
+        // Above: the row's top meets the view's.
+        assert_eq!(list_offset_showing(1, 400.0, Some(500.0)), row);
+        // Height unknown: only upwards.
+        assert_eq!(list_offset_showing(30, 0.0, None), 0.0);
     }
 
     #[test]
