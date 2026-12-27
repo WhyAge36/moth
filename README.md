@@ -116,13 +116,20 @@ it, macOS's Quick Look opens directly, and on Linux the default app.
 | `y` / `p` | copy / paste here |
 | hold `Space` | carry the selection: walk with `h`/`j`/`k`/`l`, let go to move it into the folder you are in; `Esc` puts it back |
 | `Esc` | also stops a copy or move under way |
+| `u` | in the bin: put back where it came from |
+| `e` | eject the drive this folder is on (removable drives also have a button) |
 
 These act on the selection, or else the item under the cursor. A name
 that is taken becomes "name 2". Folders update on their own when their
 contents change.
 
-Coming: the bin (putting items back), drives, then Quick Look previews
-(PDF, video, documents) in the pane.
+The bin is the system's. On macOS, Silverfish notes where the items it
+binned came from (in `~/.local/state/silverfish/bin`), since only Finder
+keeps that otherwise; items binned elsewhere cannot be put back from
+Silverfish. Showing the bin on macOS needs Full Disk Access; Silverfish
+says so there, and `o` opens the setting.
+
+Coming: Quick Look previews (PDF, video, documents) in the pane.
 
 ## Later
 

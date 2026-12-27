@@ -3569,6 +3569,7 @@ dependencies = [
  "libc",
  "moth-ui",
  "notify",
+ "objc2-foundation 0.3.2",
  "serde",
  "tempfile",
  "tokio",
