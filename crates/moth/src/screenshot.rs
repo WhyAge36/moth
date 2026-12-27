@@ -60,44 +60,5 @@ pub fn forward() -> bool {
 
 #[cfg(feature = "screenshot")]
 pub fn after_open(id: window::Id) -> Task<Msg> {
-    let Some(path) = std::env::var_os("MOTH_SCREENSHOT") else {
-        return Task::none();
-    };
-    let delay: u64 = std::env::var("MOTH_SCREENSHOT_DELAY")
-        .ok()
-        .and_then(|s| s.parse().ok())
-        .unwrap_or(6);
-    Task::perform(
-        // Wait on another thread: a blocking sleep here would stall the
-        // app's runtime, and with it animation frames.
-        async move {
-            let (done, wait) = iced::futures::channel::oneshot::channel();
-            std::thread::spawn(move || {
-                std::thread::sleep(std::time::Duration::from_secs(delay));
-                let _ = done.send(());
-            });
-            let _ = wait.await;
-        },
-        |()| (),
-    )
-    .then(move |()| window::screenshot(id))
-    .then(move |shot| {
-        if let Err(e) = save(&path, &shot) {
-            eprintln!("moth: screenshot failed: {e}");
-        }
-        iced::exit()
-    })
-}
-
-#[cfg(feature = "screenshot")]
-fn save(
-    path: &std::ffi::OsStr,
-    shot: &window::Screenshot,
-) -> Result<(), Box<dyn std::error::Error>> {
-    let file = std::io::BufWriter::new(std::fs::File::create(path)?);
-    let mut encoder = png::Encoder::new(file, shot.size.width, shot.size.height);
-    encoder.set_color(png::ColorType::Rgba);
-    encoder.set_depth(png::BitDepth::Eight);
-    encoder.write_header()?.write_image_data(&shot.rgba)?;
-    Ok(())
+    moth_ui::screenshot::after_open(id, "MOTH")
 }

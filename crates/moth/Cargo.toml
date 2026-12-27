@@ -9,11 +9,10 @@ moth-core.workspace = true
 moth-ui.workspace = true
 iced = { version = "0.14", features = ["tokio", "svg"] }
 jiff = "1.1.1"
-png = { version = "0.18.1", optional = true }
 rfd = "0.18.0"
 tokio = { version = "1.55.0", features = ["time"] }
 
 [features]
 # Developer aid: with MOTH_SCREENSHOT=<path>, render the window to a PNG and quit.
-screenshot = ["dep:png"]
+screenshot = ["moth-ui/screenshot"]
 

@@ -7,6 +7,12 @@ description = "The shared look of Moth's apps: palette, fonts, styles, a window 
 
 [dependencies]
 iced = { version = "0.14", features = ["svg"] }
+serde.workspace = true
+png = { version = "0.18.1", optional = true }
+
+[features]
+# Developer aid: render a window to a PNG and quit (see `screenshot`).
+screenshot = ["dep:png"]
 
 [target.'cfg(target_os = "macos")'.dependencies]
 objc2 = "0.6"
