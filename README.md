@@ -74,7 +74,9 @@ Nix, write that file by hand (see `config.example.toml`) and check it with
 A keyboard-driven file browser in the same look: places on the left, the
 folder in the middle, a preview on the right, the path along the bottom.
 The preview shows a folder's items, images (PNG, JPEG, GIF, WebP, BMP, TIFF,
-SVG) and the start of text files.
+SVG) and the start of text files; for the rest (PDFs, video, documents,
+HEIC photos) it asks Quick Look on macOS, and on Linux shows the thumbnail
+another app has cached.
 `silverfish [path]` opens a folder, or a file's folder with it selected.
 
     cargo run -p silverfish
@@ -129,7 +131,6 @@ keeps that otherwise; items binned elsewhere cannot be put back from
 Silverfish. Showing the bin on macOS needs Full Disk Access; Silverfish
 says so there, and `o` opens the setting.
 
-Coming: Quick Look previews (PDF, video, documents) in the pane.
 
 ## Later
 
