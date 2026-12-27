@@ -73,6 +73,8 @@ Nix, write that file by hand (see `config.example.toml`) and check it with
 
 A keyboard-driven file browser in the same look: places on the left, the
 folder in the middle, a preview on the right, the path along the bottom.
+The preview shows a folder's items, images (PNG, JPEG, GIF, WebP, BMP, TIFF,
+SVG) and the start of text files.
 `silverfish [path]` opens a folder, or a file's folder with it selected.
 
     cargo run -p silverfish
@@ -110,8 +112,8 @@ it, macOS's Quick Look opens directly, and on Linux the default app.
 | `.` | show or hide hidden items |
 
 Coming: rename, new folder, bin (`d` twice), copy and paste, moving by
-holding `Space`, a preview of folders, images and text, then Quick Look
-previews in the pane.
+holding `Space`, then Quick Look previews (PDF, video, documents) in the
+pane.
 
 ## Later
 
