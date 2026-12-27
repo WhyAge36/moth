@@ -89,12 +89,17 @@ programs.silverfish = {
 ```
 
 Its colours follow `programs.moth.theme` unless set. Without Nix, write
-`~/.config/silverfish/config.toml` (`favourites`, `show_hidden`, `[theme]`).
+`~/.config/silverfish/config.toml` (`favourites`, `show_hidden`, `peek`,
+`[theme]`).
+
+Peeking uses `peek`, found on PATH or in the Nix and Homebrew profiles, or
+set as `programs.silverfish.peek = pkgs.peek;` (a path works too). Without
+it, macOS's Quick Look opens directly, and on Linux the default app.
 
 | Key | Action |
 |---|---|
 | `j` / `k`, arrows | next / previous item |
-| `l`, `Enter` | enter a folder; on a file, peek at it (Quick Look on macOS) |
+| `l`, `Enter` | enter a folder; on a file, peek at it with [peek](https://github.com/WhyAge36/peek) |
 | `h` | up a level, with the folder you came from selected |
 | `o` | open in the default app |
 | `Shift`+`j` / `k` | select while moving; tap `Shift` alone to select or unselect one item |
