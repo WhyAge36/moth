@@ -1,3 +1,5 @@
+<p align="center"><img src="assets/moth.png" alt="Moth icon" width="160"></p>
+
 # Moth
 
 A minimal, fast mail client for Linux and macOS. Rust, [iced](https://iced.rs), GPL-3.0-or-later.
