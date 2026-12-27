@@ -2179,10 +2179,8 @@ dependencies = [
  "iced",
  "jiff",
  "moth-core",
- "objc2 0.6.5",
- "objc2-app-kit 0.3.2",
+ "moth-ui",
  "png 0.18.1",
- "raw-window-handle",
  "rfd",
  "tokio",
 ]
@@ -2207,6 +2205,16 @@ dependencies = [
  "tokio-rustls",
  "toml",
  "webpki-roots",
+]
+
+[[package]]
+name = "moth-ui"
+version = "0.1.0"
+dependencies = [
+ "iced",
+ "objc2 0.6.5",
+ "objc2-app-kit 0.3.2",
+ "raw-window-handle",
 ]
 
 [[package]]

@@ -1,7 +1,7 @@
-//! Stroke icons, embedded at compile time and tinted at runtime.
+//! Moth's stroke icons, embedded at compile time and tinted at runtime.
 
-use iced::widget::svg::{self, Handle, Svg};
-use iced::{Color, Length};
+use iced::Color;
+use iced::widget::svg::Svg;
 
 #[derive(Debug, Clone, Copy)]
 pub enum Icon {
@@ -40,9 +40,6 @@ impl Icon {
     }
 
     pub fn view(self, size: f32, color: Color) -> Svg<'static> {
-        Svg::new(Handle::from_memory(self.bytes()))
-            .width(Length::Fixed(size))
-            .height(Length::Fixed(size))
-            .style(move |_theme, _status| svg::Style { color: Some(color) })
+        moth_ui::widget::icon(self.bytes(), size, color)
     }
 }

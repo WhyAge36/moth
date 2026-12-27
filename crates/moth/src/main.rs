@@ -9,10 +9,7 @@ mod demo;
 mod icons;
 mod letter;
 mod links;
-#[cfg(target_os = "macos")]
-mod macos;
 mod screenshot;
-mod style;
 
 use iced::keyboard::{self, Key, key::Named};
 use iced::mouse::ScrollDelta;
@@ -38,11 +35,14 @@ use moth_core::{Account, Config, sync};
 
 use compose::{Composer, DraftSource, Field};
 use icons::Icon;
+use moth_ui::style;
+use moth_ui::toast::Toast;
+use moth_ui::widget::{faded, hint, one_line};
 
 const SIDEBAR_WIDTH: f32 = 280.0;
 const SEARCH_ID: &str = "search";
 /// Height of the top row (profile title on the left, actions on the right).
-pub(crate) const TOP_BAR: f32 = 32.0;
+pub(crate) use moth_ui::TOP_BAR;
 /// Horizontal scroll distance (in pixels) that counts as a profile swipe.
 const SWIPE_THRESHOLD: f32 = 140.0;
 /// A pause in scroll events this long ends a swipe gesture, including its
@@ -63,38 +63,22 @@ fn main() -> iced::Result {
 }
 
 pub(crate) fn window_settings() -> window::Settings {
-    let settings = window::Settings {
-        size: Size::new(1180.0, 760.0),
-        min_size: Some(Size::new(720.0, 420.0)),
-        ..window::Settings::default()
-    };
-    // macOS: a real window (system corners, shadow, resizing) with the title
-    // bar made transparent; the traffic lights are hidden once it opens.
-    #[cfg(target_os = "macos")]
-    let settings = window::Settings {
-        platform_specific: window::settings::PlatformSpecific {
-            title_hidden: true,
-            titlebar_transparent: true,
-            fullsize_content_view: true,
-        },
-        ..settings
-    };
-    // Elsewhere the window manager draws the frame.
-    #[cfg(not(target_os = "macos"))]
-    let settings = window::Settings {
-        decorations: false,
-        ..settings
-    };
-    // Matches the desktop entry, so the dock shows Moth's icon.
-    #[cfg(any(target_os = "linux", target_os = "freebsd", target_os = "openbsd"))]
-    let settings = window::Settings {
-        platform_specific: window::settings::PlatformSpecific {
-            application_id: "moth".into(),
-            ..Default::default()
-        },
-        ..settings
-    };
-    settings
+    moth_ui::window::settings("moth", Size::new(1180.0, 760.0), Size::new(720.0, 420.0))
+}
+
+/// The colours from the config's `[theme]`, which the config has checked.
+fn palette(theme: &moth_core::config::Theme) -> style::Palette {
+    let colour =
+        |value: &Option<String>| value.as_deref().and_then(moth_core::config::parse_colour);
+    style::Palette::from_colours(&style::Colours {
+        background: colour(&theme.background),
+        surface: colour(&theme.surface),
+        text: colour(&theme.text),
+        muted: colour(&theme.muted),
+        faint: colour(&theme.faint),
+        accent: colour(&theme.accent),
+        error: colour(&theme.error),
+    })
 }
 
 struct Moth {
@@ -377,7 +361,7 @@ impl Moth {
             }
         };
         if let Some(config) = &config {
-            style::init(style::Palette::from_theme(&config.theme));
+            style::init(palette(&config.theme));
         }
         let config = config.filter(|c| !c.accounts.is_empty());
 
@@ -504,57 +488,7 @@ impl Moth {
     /// The toast, fading in and out, floating at the bottom of the reader.
     fn toast_view(&self) -> Option<Element<'_, Msg>> {
         let (toast, since) = self.toast.as_ref()?;
-        let t = self.clock().saturating_duration_since(*since).as_secs_f32();
-        let total = toast.duration().as_secs_f32();
-        // Ease in over 0.18 s, hold, ease out over the last 0.45 s.
-        let alpha = (t / 0.18).min(1.0).min(((total - t) / 0.45).max(0.0));
-        let alpha = alpha * alpha * (3.0 - 2.0 * alpha);
-        let fade = move |c: iced::Color| iced::Color {
-            a: c.a * alpha,
-            ..c
-        };
-        let mut pill = row![
-            text(toast.text)
-                .size(13)
-                .font(style::text(Weight::Semibold))
-                .color(fade(style::text_color()))
-        ]
-        .spacing(10)
-        .align_y(Alignment::Center);
-        if let Some(hint) = toast.hint {
-            // "z to undo": the key in the text colour, the rest quiet.
-            let (key, rest) = hint.split_once(' ').unwrap_or((hint, ""));
-            let hint: Vec<text::Span<'_, ()>> = vec![
-                span(key)
-                    .font(style::text(Weight::Semibold))
-                    .color(fade(style::text_color())),
-                span(format!(" {rest}")).color(fade(style::muted())),
-            ];
-            pill = pill.push(rich_text(hint).size(12));
-        }
-        let pill = container(pill)
-            .padding([9, 16])
-            .style(move |_theme: &Theme| container::Style {
-                background: Some(fade(style::palette().raised).into()),
-                border: iced::Border::default().rounded(18),
-                shadow: iced::Shadow {
-                    color: fade(iced::Color::from_rgba(0.0, 0.0, 0.0, 0.35)),
-                    offset: iced::Vector::new(0.0, 6.0),
-                    blur_radius: 18.0,
-                },
-                ..container::Style::default()
-            });
-        // Rises a few points as it appears.
-        let lift = 22.0 + 6.0 * alpha;
-        Some(
-            container(pill)
-                .width(Length::Fill)
-                .height(Length::Fill)
-                .align_x(Alignment::Center)
-                .align_y(Alignment::End)
-                .padding(iced::Padding::new(0.0).bottom(lift))
-                .into(),
-        )
+        Some(toast.view(self.clock().saturating_duration_since(*since)))
     }
 
     /// "Syncing", breathing softly next to the title while a sync takes a
@@ -1610,8 +1544,7 @@ impl Moth {
             Msg::DragWindow(id) => return window::drag(id),
             #[cfg(target_os = "macos")]
             Msg::WindowOpened(id) => {
-                let hide =
-                    window::run(id, macos::hide_traffic_lights).map(Msg::TrafficLightsHidden);
+                let hide = moth_ui::window::hide_window_buttons(id).map(Msg::TrafficLightsHidden);
                 if let Some(subject) = screenshot::open()
                     && id == self.main_window
                     && let Some(m) = self.messages.iter().find(|m| m.subject.contains(&subject))
@@ -2492,39 +2425,6 @@ const SYNC_SHOW_AFTER: Duration = Duration::from_millis(600);
 /// The reader's scrollable, to jump back to the top.
 const READER_ID: &str = "reader";
 
-/// How long a toast stays, fade included; longer when it offers an action
-/// (undo), so there is time to take it.
-const TOAST_TIME: Duration = Duration::from_millis(2600);
-const TOAST_HINT_TIME: Duration = Duration::from_millis(4000);
-
-/// A confirmation such as "Moved to bin", with an optional quiet hint.
-#[derive(Debug, Clone, Copy)]
-struct Toast {
-    text: &'static str,
-    hint: Option<&'static str>,
-}
-
-impl Toast {
-    fn plain(text: &'static str) -> Self {
-        Self { text, hint: None }
-    }
-
-    fn with_hint(text: &'static str, hint: &'static str) -> Self {
-        Self {
-            text,
-            hint: Some(hint),
-        }
-    }
-
-    fn duration(&self) -> Duration {
-        if self.hint.is_some() {
-            TOAST_HINT_TIME
-        } else {
-            TOAST_TIME
-        }
-    }
-}
-
 /// How long a push connection idles before syncing anyway, which also picks
 /// up changes outside the inbox. Servers end IDLE after 29 minutes.
 const PUSH_TIMEOUT: Duration = Duration::from_secs(10 * 60);
@@ -2886,39 +2786,6 @@ fn list_offset_showing(index: usize, offset: f32, height: Option<f32>) -> f32 {
     }
 }
 
-/// How far the faded end of a cut-off line reaches.
-const FADE: f32 = 24.0;
-
-/// A single line of text that takes the remaining width and, when too
-/// long, fades out into `background` over its last [`FADE`] points.
-fn faded<'a>(content: iced::widget::Text<'a>, background: iced::Color) -> Element<'a, Msg> {
-    let clear = iced::Color {
-        a: 0.0,
-        ..background
-    };
-    let fade = container(space())
-        .width(FADE)
-        .height(Length::Fill)
-        .style(move |_theme: &Theme| container::Style {
-            background: Some(iced::Background::Gradient(iced::Gradient::Linear(
-                iced::gradient::Linear::new(iced::Radians(std::f32::consts::FRAC_PI_2))
-                    .add_stop(0.0, clear)
-                    .add_stop(1.0, background),
-            ))),
-            ..container::Style::default()
-        });
-    iced::widget::stack![
-        container(content.wrapping(text::Wrapping::None))
-            .width(Length::Fill)
-            .clip(true),
-        container(fade)
-            .width(Length::Fill)
-            .height(Length::Fill)
-            .align_x(Alignment::End),
-    ]
-    .into()
-}
-
 /// Who a sent mail went to, briefly: the name, else the address's local
 /// part.
 fn recipient_name(to: &moth_core::model::Address) -> &str {
@@ -2926,70 +2793,6 @@ fn recipient_name(to: &moth_core::model::Address) -> &str {
         Some(name) if !name.is_empty() => name,
         _ => to.email.split('@').next().unwrap_or(&to.email),
     }
-}
-
-/// A single line of text that takes the remaining width and is cut off at its
-/// edge instead of wrapping.
-fn one_line<'a>(text: iced::widget::Text<'a>) -> Element<'a, Msg> {
-    container(text.wrapping(text::Wrapping::None))
-        .width(Length::Fill)
-        .clip(true)
-        .into()
-}
-
-/// How long the pointer rests on a button before its hint shows.
-const HINT_DELAY: Duration = Duration::from_millis(800);
-
-/// A small hint on a long hover: what the control does and its key, e.g.
-/// "Reply  r". Same pill as the toast, so it belongs to the app.
-pub(crate) fn hint<'a>(
-    content: impl Into<Element<'a, Msg>>,
-    label: &'static str,
-    key: Option<&'static str>,
-    position: iced::widget::tooltip::Position,
-) -> Element<'a, Msg> {
-    let mut pill = row![text(label).size(12).color(style::text_color())]
-        .spacing(8)
-        .align_y(Alignment::Center);
-    if let Some(key) = key {
-        pill = pill.push(
-            container(
-                text(key)
-                    .size(11)
-                    .font(style::text(Weight::Semibold))
-                    .color(style::muted()),
-            )
-            .padding([1, 5])
-            .style(|_theme: &Theme| container::Style {
-                border: iced::Border {
-                    color: style::palette().selected,
-                    width: 1.0,
-                    radius: 4.0.into(),
-                },
-                ..container::Style::default()
-            }),
-        );
-    }
-    iced::widget::tooltip(
-        content,
-        container(pill)
-            .padding([5, 10])
-            .style(|_theme: &Theme| container::Style {
-                background: Some(style::palette().raised.into()),
-                border: iced::Border::default().rounded(8),
-                shadow: iced::Shadow {
-                    color: iced::Color::from_rgba(0.0, 0.0, 0.0, 0.3),
-                    offset: iced::Vector::new(0.0, 2.0),
-                    blur_radius: 8.0,
-                },
-                ..container::Style::default()
-            }),
-        position,
-    )
-    .gap(6)
-    .delay(HINT_DELAY)
-    .snap_within_viewport(true)
-    .into()
 }
 
 fn icon_button<'a>(icon: Icon, color: iced::Color, msg: Msg) -> Element<'a, Msg> {

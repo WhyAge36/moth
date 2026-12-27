@@ -1,4 +1,4 @@
-//! Moth's visual identity: near-black, quiet greys, one accent.
+//! The visual identity: near-black, quiet greys, one accent.
 
 use iced::font::Weight;
 use iced::widget::{button, container, rule, text_editor, text_input};
@@ -6,10 +6,10 @@ use iced::{Background, Border, Color, Font, Theme, color};
 
 pub const RADIUS: f32 = 12.0;
 
-/// Moth's colours. The defaults are its own near-black look; a `[theme]` in
-/// the config replaces any of them, and the shades in between (hover,
-/// selection, cards) are mixed from the surface and text colours so they
-/// fit whatever palette is chosen.
+/// The colours. The defaults are the apps' own near-black look; a theme
+/// replaces any of them (see [`Palette::from_colours`]), and the shades in
+/// between (hover, selection, cards) are mixed from the surface and text
+/// colours so they fit whatever palette is chosen.
 #[derive(Debug, Clone, Copy)]
 pub struct Palette {
     pub window: Color,
@@ -41,20 +41,33 @@ impl Default for Palette {
     }
 }
 
+/// A theme as set by the user: each colour as RGB, `None` to keep the
+/// default.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct Colours {
+    /// Behind everything: sidebars and around the panels.
+    pub background: Option<[u8; 3]>,
+    /// The panels content is shown on.
+    pub surface: Option<[u8; 3]>,
+    pub text: Option<[u8; 3]>,
+    /// Secondary text and icons.
+    pub muted: Option<[u8; 3]>,
+    /// The quietest text: dates, hints.
+    pub faint: Option<[u8; 3]>,
+    pub accent: Option<[u8; 3]>,
+    pub error: Option<[u8; 3]>,
+}
+
 impl Palette {
-    pub fn from_theme(theme: &moth_core::config::Theme) -> Self {
+    pub fn from_colours(colours: &Colours) -> Self {
         let default = Self::default();
-        let colour = |value: &Option<String>| {
-            value
-                .as_deref()
-                .and_then(moth_core::config::parse_colour)
-                .map(|[r, g, b]| Color::from_rgb8(r, g, b))
-        };
-        let window = colour(&theme.background).unwrap_or(default.window);
-        let pane = colour(&theme.surface).unwrap_or(default.pane);
-        let text = colour(&theme.text).unwrap_or(default.text);
+        let colour = |value: Option<[u8; 3]>| value.map(|[r, g, b]| Color::from_rgb8(r, g, b));
+        let window = colour(colours.background).unwrap_or(default.window);
+        let pane = colour(colours.surface).unwrap_or(default.pane);
+        let text = colour(colours.text).unwrap_or(default.text);
         // Keep the hand-tuned greys unless the base colours change.
-        let themed = theme.background.is_some() || theme.surface.is_some() || theme.text.is_some();
+        let themed =
+            colours.background.is_some() || colours.surface.is_some() || colours.text.is_some();
         let shade = |amount, fallback| {
             if themed {
                 mix(pane, text, amount)
@@ -69,10 +82,10 @@ impl Palette {
             selected: shade(0.075, default.selected),
             raised: shade(0.12, default.raised),
             text,
-            muted: colour(&theme.muted).unwrap_or_else(|| shade(0.5, default.muted)),
-            faint: colour(&theme.faint).unwrap_or_else(|| shade(0.2, default.faint)),
-            accent: colour(&theme.accent).unwrap_or(default.accent),
-            error: colour(&theme.error).unwrap_or(default.error),
+            muted: colour(colours.muted).unwrap_or_else(|| shade(0.5, default.muted)),
+            faint: colour(colours.faint).unwrap_or_else(|| shade(0.2, default.faint)),
+            accent: colour(colours.accent).unwrap_or(default.accent),
+            error: colour(colours.error).unwrap_or(default.error),
         }
     }
 }
@@ -151,13 +164,13 @@ pub fn pane(_theme: &Theme) -> container::Style {
 }
 
 /// A sheet that floats a little above the window: a soft shadow below it.
-/// `lift` from 0 (flat) to 1 (the open mail).
+/// `lift` from 0 (flat) to 1 (the item in focus).
 pub fn sheet(lift: f32) -> impl Fn(&Theme) -> container::Style {
     move |_theme| container::Style {
         background: Some(palette().pane.into()),
         border: Border::default().rounded(RADIUS),
-        // All around and soft, and no wider than the margin the reader
-        // keeps around its sheets, so it is never cut off.
+        // All around and soft, and at most 14 points wide, so a margin of
+        // that much keeps it from being cut off.
         shadow: iced::Shadow {
             color: Color::from_rgba(0.0, 0.0, 0.0, 0.22 + 0.12 * lift),
             offset: iced::Vector::new(0.0, lift),
@@ -180,7 +193,7 @@ pub fn ghost(_theme: &Theme, status: button::Status) -> button::Style {
     }
 }
 
-/// A clickable attachment in the reader.
+/// A small clickable item on a card, such as an attachment.
 pub fn chip(_theme: &Theme, status: button::Status) -> button::Style {
     button::Style {
         background: Some(
@@ -196,7 +209,7 @@ pub fn chip(_theme: &Theme, status: button::Status) -> button::Style {
     }
 }
 
-/// A row in the mail list.
+/// A row in a list.
 pub fn list_item(selected: bool) -> impl Fn(&Theme, button::Status) -> button::Style {
     move |_theme, status| button::Style {
         background: if selected {
@@ -246,7 +259,7 @@ pub fn search(_theme: &Theme, status: text_input::Status) -> text_input::Style {
     }
 }
 
-/// The one filled button: the accent colour, for Send.
+/// The one filled button: the accent colour, for the main action.
 pub fn primary(_theme: &Theme, status: button::Status) -> button::Style {
     let background = match status {
         button::Status::Hovered | button::Status::Pressed => Color {
@@ -267,7 +280,7 @@ pub fn primary(_theme: &Theme, status: button::Status) -> button::Style {
     }
 }
 
-/// A text field without its own box: the compose fields sit on the pane,
+/// A text field without its own box, for fields that sit on a pane
 /// separated by thin lines.
 pub fn bare_input(_theme: &Theme, _status: text_input::Status) -> text_input::Style {
     text_input::Style {

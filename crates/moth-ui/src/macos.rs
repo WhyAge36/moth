@@ -1,8 +1,4 @@
-//! macOS window tweaks.
-//!
-//! Moth keeps a real titled window so macOS draws the rounded corners (with the
-//! system's radius), the shadow and resizing. The title bar is made transparent
-//! and hidden through iced's window settings; this hides the traffic lights.
+//! macOS window tweaks: hiding the traffic lights. See [`crate::window`].
 
 use objc2_app_kit::{NSView, NSWindowButton};
 use raw_window_handle::RawWindowHandle;

@@ -12,6 +12,11 @@ have their own folder. Without a config it shows demo mail.
 
 ## Develop
 
+The workspace has three crates: `moth-core` (accounts, IMAP, SMTP, the
+store; no UI), `moth-ui` (the look shared by Moth's apps: palette, fonts,
+styles, windows without a title bar, toasts and hover hints) and `moth`
+(the mail app).
+
     nix develop
     cargo run -p moth
     cargo test
