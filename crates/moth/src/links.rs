@@ -132,9 +132,15 @@ mod tests {
         assert_eq!(
             links(body),
             [
-                ("https://musikverein-seeland.ch/dv", "https://musikverein-seeland.ch/dv".into()),
+                (
+                    "https://musikverein-seeland.ch/dv",
+                    "https://musikverein-seeland.ch/dv".into()
+                ),
                 ("www.ethz.ch", "https://www.ethz.ch".into()),
-                ("info@musikverein-seeland.ch", "mailto:info@musikverein-seeland.ch".into()),
+                (
+                    "info@musikverein-seeland.ch",
+                    "mailto:info@musikverein-seeland.ch".into()
+                ),
             ]
         );
     }

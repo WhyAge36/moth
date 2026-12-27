@@ -34,15 +34,15 @@ use moth_core::store::Store;
 use moth_core::{Account, Config, sync};
 
 use compose::{Composer, DraftSource, Field};
+use dusk::style;
+use dusk::toast::Toast;
+use dusk::widget::{faded, hint, one_line};
 use icons::Icon;
-use moth_ui::style;
-use moth_ui::toast::Toast;
-use moth_ui::widget::{faded, hint, one_line};
 
 const SIDEBAR_WIDTH: f32 = 280.0;
 const SEARCH_ID: &str = "search";
 /// Height of the top row (profile title on the left, actions on the right).
-pub(crate) use moth_ui::TOP_BAR;
+pub(crate) use dusk::TOP_BAR;
 /// Horizontal scroll distance (in pixels) that counts as a profile swipe.
 const SWIPE_THRESHOLD: f32 = 140.0;
 /// A pause in scroll events this long ends a swipe gesture, including its
@@ -63,7 +63,7 @@ fn main() -> iced::Result {
 }
 
 pub(crate) fn window_settings() -> window::Settings {
-    moth_ui::window::settings("moth", Size::new(1180.0, 760.0), Size::new(720.0, 420.0))
+    dusk::window::settings("moth", Size::new(1180.0, 760.0), Size::new(720.0, 420.0))
 }
 
 /// The colours from the config's `[theme]`, which the config has checked.
@@ -1544,7 +1544,7 @@ impl Moth {
             Msg::DragWindow(id) => return window::drag(id),
             #[cfg(target_os = "macos")]
             Msg::WindowOpened(id) => {
-                let hide = moth_ui::window::hide_window_buttons(id).map(Msg::TrafficLightsHidden);
+                let hide = dusk::window::hide_window_buttons(id).map(Msg::TrafficLightsHidden);
                 if let Some(subject) = screenshot::open()
                     && id == self.main_window
                     && let Some(m) = self.messages.iter().find(|m| m.subject.contains(&subject))

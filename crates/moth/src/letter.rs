@@ -825,7 +825,9 @@ mod tests {
         assert_eq!(
             blocks(&body),
             [
-                Block::Paragraph("Diese Mail geht an die Mitglieder der Musikverein Seeland".into()),
+                Block::Paragraph(
+                    "Diese Mail geht an die Mitglieder der Musikverein Seeland".into()
+                ),
                 Block::Paragraph("Lieber Jonas".into()),
                 Block::Paragraph(long.into()),
                 Block::Paragraph("Herzlich\nNina".into()),

@@ -12,10 +12,10 @@ have their own folder. Without a config it shows demo mail.
 
 ## Develop
 
-The workspace has four crates: `moth-core` (accounts, IMAP, SMTP, the
-store; no UI), `moth-ui` (the look shared by the apps: palette, fonts,
-styles, windows without a title bar, toasts, hover hints, long lists),
-`moth` (the mail app) and `silverfish` (the file browser, below).
+The workspace has two crates: `moth-core` (accounts, IMAP, SMTP, the
+store; no UI) and `moth` (the app). The look (palette, fonts, styles,
+windows without a title bar, toasts, hover hints, long lists) comes from
+[Dusk](https://github.com/WhyAge36/dusk), shared with Silverfish.
 
     nix develop
     cargo run -p moth
@@ -69,80 +69,18 @@ Nix, write that file by hand (see `config.example.toml`) and check it with
 | `Tab` / `Shift`+`Tab` | next / previous field in compose (takes an address suggestion when one shows) |
 | `Esc`, `Cmd`+`W` | close the compose window; asks to save or discard if anything was written |
 
-## Silverfish
+## Siblings
 
-A keyboard-driven file browser in the same look: places on the left, the
-folder in the middle, a preview on the right, the path along the bottom.
-The preview shows a folder as the next column (entering it slides it
-over), images (PNG, JPEG, GIF, WebP, BMP, TIFF, SVG) and the start of text
-files, with code coloured; for the rest (PDFs, video, documents, HEIC
-photos) it asks Quick Look on macOS, and on Linux shows the thumbnail
-another app has cached.
-`silverfish [path]` opens a folder, or a file's folder with it selected.
+[Silverfish](https://github.com/WhyAge36/silverfish), a keyboard-driven
+file browser, shares Moth's look through
+[Dusk](https://github.com/WhyAge36/dusk). To work on Dusk and Moth
+together, point Moth at a local checkout in `.cargo/config.toml` (not
+committed):
 
-    cargo run -p silverfish
-    nix build .#silverfish
-
-With home-manager (the default module brings both apps):
-
-```nix
-programs.silverfish = {
-  enable = true;
-  favourites = [ "~" "~/Documents" "~/Programming" ];
-  details = [ "size" "modified" ];    # columns at startup; i changes them
-  editor = pkgs.neovim;                # what e opens files in (nvim by default)
-  syntax.keyword = "#c678dd";          # code colours: keyword, function,
-                                       # string, type, constant, comment
-  defaultFileManager = true; # Linux: folders open in Silverfish
-};
+```toml
+[patch."https://github.com/WhyAge36/dusk"]
+dusk = { path = "../Dusk" }
 ```
-
-Its colours follow `programs.moth.theme` unless set. Without Nix, write
-`~/.config/silverfish/config.toml` (`favourites`, `show_hidden`, `peek`,
-`details`, `editor`, `terminal`, `[theme]`, `[syntax]`).
-
-`e` opens a text file or a folder in the editor, in a new Ghostty window
-started in the folder shown; `terminal` names another terminal (the editor
-and the file go after its words), or `[ ]` for an editor with its own
-window.
-
-Peeking uses `peek`, found on PATH or in the Nix and Homebrew profiles, or
-set as `programs.silverfish.peek = pkgs.peek;` (a path works too). Without
-it, macOS's Quick Look opens directly, and on Linux the default app.
-
-| Key | Action |
-|---|---|
-| `j` / `k`, arrows | next / previous item |
-| `l`, `Enter` | enter a folder; on a file, peek at it with [peek](https://github.com/WhyAge36/peek) |
-| `h` | up a level, with the folder you came from selected |
-| `o` | open in the default app |
-| `e` | edit: a text file or folder in nvim, in a new terminal window |
-| `Shift`+`j` / `k` | select while moving; tap `Shift` alone to select or unselect one item |
-| `Esc` | clear the selection (or close the filter or path) |
-| `/` | filter this folder |
-| `i` | detail columns: a panel where each column has a letter (`k` kind, `s` size, `m` modified, `c` created, `p` permissions); `i` or `Esc` closes it |
-| `g` | type a path to go to |
-| `1`-`9` | favourites |
-| `.` | show or hide hidden items |
-| `r` | rename (`Enter` to keep, `Esc` to leave it) |
-| `n` | new folder, ready to name |
-| `d` `d` | move to the bin: the first `d` asks, any other key takes it back |
-| `y` / `p` | copy / paste here |
-| hold `Space` | carry the selection: it lifts onto a card, walk with `h`/`j`/`k`/`l`, let go to move it into the folder you are in; `Esc` puts it back |
-| `Esc` | also stops a copy or move under way |
-| `u` | in the bin: put back where it came from |
-| `E` | eject the drive this folder is on (removable drives also have a button) |
-
-These act on the selection, or else the item under the cursor. A name
-that is taken becomes "name 2". Folders update on their own when their
-contents change.
-
-The bin is the system's. On macOS, Silverfish notes where the items it
-binned came from (in `~/.local/state/silverfish/bin`), since only Finder
-keeps that otherwise; items binned elsewhere cannot be put back from
-Silverfish. Showing the bin on macOS needs Full Disk Access; Silverfish
-says so there, and `o` opens the setting.
-
 
 ## Later
 

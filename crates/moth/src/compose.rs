@@ -14,7 +14,7 @@ use moth_core::store::ServerRef;
 use crate::icons::Icon;
 
 use crate::Msg;
-use moth_ui::style;
+use dusk::style;
 
 pub struct Composer {
     pub draft: Draft,
@@ -240,14 +240,14 @@ impl Composer {
         const SEND_KEY: &str = "\u{2318} \u{21a9}";
         #[cfg(not(target_os = "macos"))]
         const SEND_KEY: &str = "Ctrl+Enter";
-        let send = moth_ui::widget::hint(
+        let send = dusk::widget::hint(
             send,
             "Send",
             Some(SEND_KEY),
             iced::widget::tooltip::Position::Bottom,
         );
 
-        let attach = moth_ui::widget::hint(
+        let attach = dusk::widget::hint(
             button(Icon::Attach.view(16.0, style::muted()))
                 .padding(6)
                 .style(style::ghost)
@@ -259,7 +259,7 @@ impl Composer {
 
         // × closes. With something written it first asks whether to keep
         // it as a draft; × again changes its mind.
-        let close = moth_ui::widget::hint(
+        let close = dusk::widget::hint(
             button(Icon::Close.view(14.0, style::muted()))
                 .padding(7)
                 .style(style::ghost)

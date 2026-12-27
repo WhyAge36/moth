@@ -60,5 +60,5 @@ pub fn forward() -> bool {
 
 #[cfg(feature = "screenshot")]
 pub fn after_open(id: window::Id) -> Task<Msg> {
-    moth_ui::screenshot::after_open(id, "MOTH")
+    dusk::screenshot::after_open(id, "MOTH")
 }

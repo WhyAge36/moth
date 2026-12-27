@@ -40,6 +40,6 @@ impl Icon {
     }
 
     pub fn view(self, size: f32, color: Color) -> Svg<'static> {
-        moth_ui::widget::icon(self.bytes(), size, color)
+        dusk::widget::icon(self.bytes(), size, color)
     }
 }

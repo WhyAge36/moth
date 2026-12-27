@@ -9,27 +9,17 @@
   librsvg,
   libicns,
   runtimeLibs ? [ ],
-  # Which of the workspace's apps to build: "moth" or "silverfish".
-  app ? "moth",
 }:
 
 let
-  apps = {
-    moth = {
-      name = "Moth";
-      description = "A minimal, fast mail client";
-      category = "public.app-category.productivity";
-    };
-    silverfish = {
-      name = "Silverfish";
-      description = "A keyboard-driven file browser";
-      category = "public.app-category.utilities";
-    };
+  info = {
+    name = "Moth";
+    description = "A minimal, fast mail client";
+    category = "public.app-category.productivity";
   };
-  info = apps.${app};
 in
 rustPlatform.buildRustPackage rec {
-  pname = app;
+  pname = "moth";
   version = (lib.importTOML ../Cargo.toml).workspace.package.version;
 
   src = lib.fileset.toSource {
@@ -42,10 +32,14 @@ rustPlatform.buildRustPackage rec {
     ];
   };
 
-  cargoLock.lockFile = ../Cargo.lock;
+  # Dusk comes from git, pinned by Cargo.lock.
+  cargoLock = {
+    lockFile = ../Cargo.lock;
+    allowBuiltinFetchGit = true;
+  };
   cargoBuildFlags = [
     "-p"
-    app
+    pname
   ];
   cargoTestFlags = cargoBuildFlags;
 
@@ -59,8 +53,7 @@ rustPlatform.buildRustPackage rec {
     librsvg
     libicns
   ];
-  # Mail needs TLS and SQLite; the other apps need neither.
-  buildInputs = lib.optionals (app == "moth") [
+  buildInputs = [
     aws-lc
     sqlite
   ];
@@ -99,6 +92,7 @@ rustPlatform.buildRustPackage rec {
     inherit (info) description;
     license = lib.licenses.gpl3Plus;
     mainProgram = pname;
+    homepage = "https://github.com/WhyAge36/moth";
     platforms = lib.platforms.linux ++ lib.platforms.darwin;
   };
 }

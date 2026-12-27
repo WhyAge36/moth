@@ -1,6 +1,6 @@
 [workspace]
 resolver = "3"
-members = ["crates/moth-core", "crates/moth-ui", "crates/moth", "crates/silverfish"]
+members = ["crates/moth-core", "crates/moth"]
 
 [workspace.package]
 version = "0.1.0"
@@ -9,7 +9,7 @@ license = "GPL-3.0-or-later"
 
 [workspace.dependencies]
 moth-core = { path = "crates/moth-core" }
-moth-ui = { path = "crates/moth-ui" }
+dusk = { git = "https://github.com/WhyAge36/dusk" }
 serde = { version = "1", features = ["derive"] }
 toml = "1"
 thiserror = "2"

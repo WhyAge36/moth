@@ -1,5 +1,5 @@
 {
-  description = "Moth - a minimal, fast mail client, and its sibling apps";
+  description = "Moth - a minimal, fast mail client";
 
   inputs = {
     nixpkgs.url = "github:NixOS/nixpkgs/nixos-unstable";
@@ -31,22 +31,12 @@
         ];
     in
     {
-      packages = forAllSystems (
-        pkgs:
-        let
-          app =
-            name:
-            pkgs.callPackage ./nix/package.nix {
-              app = name;
-              runtimeLibs = pkgs.lib.optionals pkgs.stdenv.hostPlatform.isLinux (linuxRuntimeLibs pkgs);
-            };
-        in
-        rec {
-          moth = app "moth";
-          silverfish = app "silverfish";
-          default = moth;
-        }
-      );
+      packages = forAllSystems (pkgs: rec {
+        moth = pkgs.callPackage ./nix/package.nix {
+          runtimeLibs = pkgs.lib.optionals pkgs.stdenv.hostPlatform.isLinux (linuxRuntimeLibs pkgs);
+        };
+        default = moth;
+      });
 
       devShells = forAllSystems (pkgs: {
         default = pkgs.mkShell {
@@ -66,15 +56,9 @@
         };
       });
 
-      homeManagerModules = {
+      homeManagerModules = rec {
         moth = import ./nix/hm-module.nix self;
-        silverfish = import ./nix/silverfish-hm.nix self;
-        default = {
-          imports = [
-            self.homeManagerModules.moth
-            self.homeManagerModules.silverfish
-          ];
-        };
+        default = moth;
       };
 
       formatter = forAllSystems (pkgs: pkgs.nixfmt-rfc-style);
