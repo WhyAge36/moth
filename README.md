@@ -12,10 +12,10 @@ have their own folder. Without a config it shows demo mail.
 
 ## Develop
 
-The workspace has three crates: `moth-core` (accounts, IMAP, SMTP, the
-store; no UI), `moth-ui` (the look shared by Moth's apps: palette, fonts,
-styles, windows without a title bar, toasts and hover hints) and `moth`
-(the mail app).
+The workspace has four crates: `moth-core` (accounts, IMAP, SMTP, the
+store; no UI), `moth-ui` (the look shared by the apps: palette, fonts,
+styles, windows without a title bar, toasts, hover hints, long lists),
+`moth` (the mail app) and `silverfish` (the file browser, below).
 
     nix develop
     cargo run -p moth
@@ -68,6 +68,45 @@ Nix, write that file by hand (see `config.example.toml`) and check it with
 | `Cmd`+`Enter` | send (in a compose window) |
 | `Tab` / `Shift`+`Tab` | next / previous field in compose (takes an address suggestion when one shows) |
 | `Esc`, `Cmd`+`W` | close the compose window; asks to save or discard if anything was written |
+
+## Silverfish
+
+A keyboard-driven file browser in the same look: places on the left, the
+folder in the middle, a preview on the right, the path along the bottom.
+`silverfish [path]` opens a folder, or a file's folder with it selected.
+
+    cargo run -p silverfish
+    nix build .#silverfish
+
+With home-manager (the default module brings both apps):
+
+```nix
+programs.silverfish = {
+  enable = true;
+  favourites = [ "~" "~/Documents" "~/Programming" ];
+  defaultFileManager = true; # Linux: folders open in Silverfish
+};
+```
+
+Its colours follow `programs.moth.theme` unless set. Without Nix, write
+`~/.config/silverfish/config.toml` (`favourites`, `show_hidden`, `[theme]`).
+
+| Key | Action |
+|---|---|
+| `j` / `k`, arrows | next / previous item |
+| `l`, `Enter` | enter a folder; on a file, peek at it (Quick Look on macOS) |
+| `h` | up a level, with the folder you came from selected |
+| `o` | open in the default app |
+| `Shift`+`j` / `k` | select while moving; tap `Shift` alone to select or unselect one item |
+| `Esc` | clear the selection (or close the filter or path) |
+| `/` | filter this folder |
+| `g` | type a path to go to |
+| `1`-`9` | favourites |
+| `.` | show or hide hidden items |
+
+Coming: rename, new folder, bin (`d` twice), copy and paste, moving by
+holding `Space`, a preview of folders, images and text, then Quick Look
+previews in the pane.
 
 ## Later
 

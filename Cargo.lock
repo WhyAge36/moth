@@ -3403,6 +3403,20 @@ dependencies = [
 ]
 
 [[package]]
+name = "silverfish"
+version = "0.1.0"
+dependencies = [
+ "iced",
+ "jiff",
+ "libc",
+ "moth-ui",
+ "serde",
+ "tempfile",
+ "tokio",
+ "toml",
+]
+
+[[package]]
 name = "simd-adler32"
 version = "0.3.10"
 source = "registry+https://github.com/rust-lang/crates.io-index"

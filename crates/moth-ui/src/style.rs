@@ -91,7 +91,7 @@ impl Palette {
 }
 
 /// `amount` of the way from `a` to `b`.
-fn mix(a: Color, b: Color, amount: f32) -> Color {
+pub fn mix(a: Color, b: Color, amount: f32) -> Color {
     let t = amount.clamp(0.0, 1.0);
     Color::from_rgb(
         a.r + (b.r - a.r) * t,

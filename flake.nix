@@ -66,8 +66,16 @@
         };
       });
 
-      homeManagerModules.default = import ./nix/hm-module.nix self;
-      homeManagerModules.moth = self.homeManagerModules.default;
+      homeManagerModules = {
+        moth = import ./nix/hm-module.nix self;
+        silverfish = import ./nix/silverfish-hm.nix self;
+        default = {
+          imports = [
+            self.homeManagerModules.moth
+            self.homeManagerModules.silverfish
+          ];
+        };
+      };
 
       formatter = forAllSystems (pkgs: pkgs.nixfmt-rfc-style);
     };

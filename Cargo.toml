@@ -1,6 +1,6 @@
 [workspace]
 resolver = "3"
-members = ["crates/moth-core", "crates/moth-ui", "crates/moth"]
+members = ["crates/moth-core", "crates/moth-ui", "crates/moth", "crates/silverfish"]
 
 [workspace.package]
 version = "0.1.0"
