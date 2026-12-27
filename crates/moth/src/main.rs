@@ -2034,7 +2034,7 @@ impl Moth {
             style::muted()
         };
         let label: Element<'_, Msg> = match i {
-            0 => Icon::All.view(16.0, color).into(),
+            0 => Icon::All.view(16.0, color),
             i => text(initial(&self.accounts[i - 1]))
                 .size(12)
                 .font(style::text(Weight::Bold))
