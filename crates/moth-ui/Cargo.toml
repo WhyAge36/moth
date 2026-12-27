@@ -6,7 +6,7 @@ license.workspace = true
 description = "The shared look of Moth's apps: palette, fonts, styles, a window without a title bar, toasts and hints."
 
 [dependencies]
-iced = { version = "0.14", features = ["svg"] }
+iced = { version = "0.14", features = ["svg", "advanced"] }
 serde.workspace = true
 png = { version = "0.18.1", optional = true }
 

@@ -9,12 +9,14 @@
 //! - [`toast`]: the floating confirmation pill.
 //! - [`list`]: long lists that only build the rows in view.
 //! - [`theme`]: the `[theme]` table of an app's config.
+//! - [`slide`]: content sliding in, and the easing for motion.
 
 pub mod list;
 #[cfg(target_os = "macos")]
 mod macos;
 #[cfg(feature = "screenshot")]
 pub mod screenshot;
+pub mod slide;
 pub mod style;
 pub mod theme;
 pub mod toast;
