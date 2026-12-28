@@ -180,6 +180,22 @@ fn is_zero(value: &str) -> bool {
     number.parse::<f32>().is_ok_and(|n| n == 0.0)
 }
 
+/// Whether a link may be opened: the web and mail only, nothing else an
+/// app could be asked to open.
+pub fn openable(target: &str) -> bool {
+    let lower = target.get(..8).unwrap_or(target).to_ascii_lowercase();
+    lower.starts_with("https://") || lower.starts_with("http://") || lower.starts_with("mailto:")
+}
+
+/// The label to show for a link to `target`: a label that names another
+/// site than the one the link goes to is replaced by where it really goes.
+pub fn honest_label(label: &str, target: &str) -> String {
+    match (label_host(label), href_host(target)) {
+        (Some(shown), Some(real)) if !same_site(&shown, &real) => real,
+        _ => label.to_owned(),
+    }
+}
+
 /// The host of a link label that looks like a web address ("paypal.com",
 /// "https://www.paypal.com/login"), lowercased.
 fn label_host(label: &str) -> Option<String> {
@@ -431,15 +447,10 @@ impl Writer {
                     .strip_prefix("mailto:")
                     .is_some_and(|address| address.eq_ignore_ascii_case(&label))
                     || href.trim_end_matches('/') == label.trim_end_matches('/');
-                if plain || !(href.starts_with("http") || href.starts_with("mailto:")) {
+                if plain || !openable(href) {
                     self.text(&label);
                 } else {
-                    // A label naming another site than the one the link goes
-                    // to shows where it really goes.
-                    let label = match (label_host(&label), href_host(href)) {
-                        (Some(shown), Some(real)) if !same_site(&shown, &real) => real,
-                        _ => label,
-                    };
+                    let label = honest_label(&label, href);
                     let buf = self.buf();
                     if !buf.is_empty() && !buf.ends_with([' ', '\n', '(']) {
                         buf.push(' ');

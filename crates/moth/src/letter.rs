@@ -537,8 +537,11 @@ pub fn runs(text: &str) -> Vec<Run> {
                         Some(inner) if !inner.is_empty() => (inner, true),
                         _ => (piece, false),
                     };
+                // Whatever wrote the label, it may not name another site
+                // than the link opens: text made to look like a link to
+                // paypal.com shows where it really goes.
                 atoms.push(Atom::Link {
-                    text: label.to_owned(),
+                    text: moth_core::html::honest_label(label, target),
                     target: target.to_owned(),
                     bold,
                 });
@@ -583,7 +586,7 @@ fn markdown_links(text: &str) -> Vec<(Option<&str>, &str)> {
             let url = &url_part[..end];
             let ok = !label.is_empty()
                 && !url.contains(char::is_whitespace)
-                && (url.starts_with("http") || url.starts_with("mailto:"));
+                && moth_core::html::openable(url);
             ok.then_some((label, url, open + 1 + close + 2 + end + 1))
         });
         match found {
@@ -1150,5 +1153,27 @@ mod tests {
         }
         let took = started.elapsed();
         assert!(took < std::time::Duration::from_secs(3), "took {took:?}");
+    }
+
+    /// A label naming one site cannot link to another, however the link
+    /// was written; only web and mail links open.
+    #[test]
+    fn links_cannot_pretend() {
+        let link = |text: &str| {
+            runs(text)
+                .into_iter()
+                .find(|r| r.link.is_some())
+                .map(|r| (r.text, r.link.unwrap()))
+        };
+        assert_eq!(
+            link("Log in: [https://paypal.com/login](https://evil.example/x)"),
+            Some(("evil.example".into(), "https://evil.example/x".into()))
+        );
+        assert_eq!(
+            link("[paypal.com](https://www.paypal.com/signin)"),
+            Some(("paypal.com".into(), "https://www.paypal.com/signin".into()))
+        );
+        assert_eq!(link("[Open](httpx://evil)"), None);
+        assert_eq!(link("[Open](file:///etc/passwd)"), None);
     }
 }
