@@ -28,7 +28,7 @@ use iced::{Alignment, Element, Length, Size, Subscription, Task, Theme, window};
 use jiff::{Timestamp, ZonedDateTime, tz::TimeZone};
 use moth_core::actions::{self, Action, Change};
 use moth_core::drafts;
-use moth_core::model::{Folder, Message, MessageId, from_same_sender};
+use moth_core::model::{Address, Folder, Message, MessageId, from_same_sender};
 use moth_core::send::{self, Attachment, Draft};
 use moth_core::store::Store;
 use moth_core::{Account, Config, sync};
@@ -103,6 +103,9 @@ struct Moth {
     configs: Vec<Account>,
     recent_days: u32,
     store_path: Option<std::path::PathBuf>,
+    /// Reads of the store after syncs, started and shown.
+    reloads: u64,
+    reloads_shown: u64,
     /// Changes waiting to be sent to the server, oldest first.
     outbox: Vec<Action>,
     /// A batch of `outbox` is on its way to the server.
@@ -306,6 +309,14 @@ enum Msg {
     TrafficLightsHidden(usize),
     /// Ok carries a note on folders that were skipped, if any.
     Synced(String, Result<Option<String>, String>),
+    /// The store was read again after a sync (which read, the account,
+    /// the messages and contacts).
+    #[allow(clippy::type_complexity)]
+    Reloaded(
+        u64,
+        String,
+        std::sync::Arc<Result<(Vec<Message>, Vec<Address>), String>>,
+    ),
     /// Result of sending a batch: per account, an error if it failed, and
     /// whether the batch contained deletes.
     Sent(Vec<(String, Option<String>, bool)>),
@@ -329,6 +340,8 @@ impl Moth {
             configs: Vec::new(),
             recent_days: 0,
             store_path: None,
+            reloads: 0,
+            reloads_shown: 0,
             outbox: Vec::new(),
             sending: false,
             main_window,
@@ -412,12 +425,65 @@ impl Moth {
     fn reload(&mut self) {
         let Some(store) = &self.store else { return };
         match store.messages() {
-            Ok(messages) => self.messages = messages,
+            Ok(messages) => {
+                let me: Vec<&str> = self.configs.iter().map(|a| a.address.as_str()).collect();
+                let contacts = moth_core::model::contacts(&messages, &me);
+                self.replace_messages(messages, contacts);
+            }
             Err(e) => self.status = Some(e.to_string()),
         }
+    }
+
+    /// After a sync: the store is read again on another thread (a large
+    /// mailbox takes a while), then what waited for it runs. A store
+    /// without a file (tests, demo) is read here.
+    fn reload_after_sync(&mut self, account: String) -> Task<Msg> {
+        let Some(path) = self.store_path.clone().filter(|_| self.store.is_some()) else {
+            self.reload();
+            return self.after_reload(&account);
+        };
+        self.reloads += 1;
+        let number = self.reloads;
+        let me: Vec<String> = self.configs.iter().map(|a| a.address.clone()).collect();
+        Task::perform(
+            async move {
+                tokio::task::spawn_blocking(move || {
+                    let store = Store::open(&path).map_err(|e| e.to_string())?;
+                    let messages = store.messages().map_err(|e| e.to_string())?;
+                    let me: Vec<&str> = me.iter().map(String::as_str).collect();
+                    let contacts = moth_core::model::contacts(&messages, &me);
+                    Ok((messages, contacts))
+                })
+                .await
+                .unwrap_or_else(|e| Err(e.to_string()))
+            },
+            move |result| Msg::Reloaded(number, account.clone(), std::sync::Arc::new(result)),
+        )
+    }
+
+    /// What waits for the messages a sync brought.
+    fn after_reload(&mut self, account: &str) -> Task<Msg> {
+        if self.selected.is_none() {
+            self.select_first();
+        }
+        let mut tasks = Vec::new();
+        // An undo asked for before the bin's copy was known.
+        if self.undo_waiting
+            && let Some(deleted) = &self.last_delete
+            && deleted.account == *account
+            && self.in_trash(deleted).is_some()
+        {
+            tasks.push(self.update(Msg::Undo));
+        }
+        Task::batch(tasks)
+    }
+
+    /// Puts `messages` (and the contacts made from them) in place, keeping
+    /// the selection if it still exists.
+    fn replace_messages(&mut self, messages: Vec<Message>, contacts: Vec<Address>) {
+        self.messages = messages;
         self.view.invalidate();
-        let me: Vec<&str> = self.configs.iter().map(|a| a.address.as_str()).collect();
-        self.contacts = moth_core::model::contacts(&self.messages, &me);
+        self.contacts = contacts;
         if self
             .selected
             .is_some_and(|id| !self.messages.iter().any(|m| m.id == id))
@@ -1604,6 +1670,19 @@ impl Moth {
                     eprintln!("moth: window buttons hidden");
                 }
             }
+            Msg::Reloaded(number, account, result) => {
+                // An older read finishing late changes nothing.
+                if number > self.reloads_shown {
+                    self.reloads_shown = number;
+                    match std::sync::Arc::try_unwrap(result)
+                        .unwrap_or_else(|shared| (*shared).clone())
+                    {
+                        Ok((messages, contacts)) => self.replace_messages(messages, contacts),
+                        Err(e) => self.status = Some(e),
+                    }
+                }
+                return self.after_reload(&account);
+            }
             Msg::Synced(account, result) => {
                 self.syncing.remove(&account);
                 match result {
@@ -1615,22 +1694,11 @@ impl Moth {
                     }
                     Err(e) => self.status = Some(format!("{account}: {e}")),
                 }
-                self.reload();
-                if self.selected.is_none() {
-                    self.select_first();
-                }
                 let mut tasks = Vec::new();
-                // An undo asked for before the bin's copy was known.
-                if self.undo_waiting
-                    && let Some(deleted) = &self.last_delete
-                    && deleted.account == account
-                    && self.in_trash(deleted).is_some()
-                {
-                    tasks.push(self.update(Msg::Undo));
-                }
                 if self.remote_pending.remove(&account) {
                     tasks.push(self.sync(&account));
                 }
+                tasks.push(self.reload_after_sync(account));
                 return Task::batch(tasks);
             }
         }
@@ -2981,6 +3049,8 @@ mod tests {
             configs: vec![account],
             recent_days: 90,
             store_path: None,
+            reloads: 0,
+            reloads_shown: 0,
             outbox: Vec::new(),
             sending: false,
             main_window: window::Id::unique(),
@@ -3604,6 +3674,26 @@ mod tests {
         let _ = moth.update(Msg::Delete);
         assert!(moth.composers[&window].source.is_none());
         assert!(!moth.messages.iter().any(|m| m.id == id));
+    }
+
+    #[test]
+    fn an_older_read_of_the_store_never_wins() {
+        let mut moth = moth_with_store();
+        let newer = vec![moth.messages[0].clone()];
+        let older = Vec::new();
+        moth.reloads = 2;
+        let _ = moth.update(Msg::Reloaded(
+            2,
+            "iCloud".into(),
+            std::sync::Arc::new(Ok((newer, Vec::new()))),
+        ));
+        assert_eq!(moth.messages.len(), 1);
+        let _ = moth.update(Msg::Reloaded(
+            1,
+            "iCloud".into(),
+            std::sync::Arc::new(Ok((older, Vec::new()))),
+        ));
+        assert_eq!(moth.messages.len(), 1);
     }
 
     #[test]
