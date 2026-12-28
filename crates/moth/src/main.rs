@@ -2132,7 +2132,7 @@ impl Moth {
         let Some(message) = self.selected() else {
             return container(
                 container(Icon::Moth.view(
-                    72.0,
+                    110.0,
                     iced::Color {
                         a: 0.35,
                         ..style::faint()
