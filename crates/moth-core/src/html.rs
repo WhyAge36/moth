@@ -10,6 +10,9 @@ pub fn to_markdown(html: &str) -> String {
     let mut out = Writer::default();
     // Open elements, to match end tags and know what is hidden.
     let mut open: Vec<Open> = Vec::new();
+    // How many of the open elements are list items: asked at every tag, so
+    // counted rather than searched for.
+    let mut in_li = 0usize;
     let mut list: Vec<Option<u32>> = Vec::new();
 
     for token in Tokenizer::new(html).flatten() {
@@ -45,19 +48,14 @@ pub fn to_markdown(html: &str) -> String {
                     match name.as_str() {
                         "br" => out.line_break(),
                         "hr" => out.block("---"),
-                        "p" | "div" | "table" | "section"
-                            if open.iter().any(|o| o.name == "li") => {}
+                        "p" | "div" | "table" | "section" if in_li > 0 => {}
                         "p" | "div" | "table" | "section" | "article" | "header" | "footer"
                         | "center" | "main" | "address" | "figure" => out.paragraph(),
                         "tr" | "dt" | "dd" => out.line(),
                         "td" | "th" => out.cell(),
                         // In a list (a table of contents) a heading is bold
                         // item text; elsewhere a heading of its own.
-                        "h1" | "h2" | "h3" | "h4" | "h5" | "h6"
-                            if open.iter().any(|o| o.name == "li") =>
-                        {
-                            out.mark("**")
-                        }
+                        "h1" | "h2" | "h3" | "h4" | "h5" | "h6" if in_li > 0 => out.mark("**"),
                         "h1" | "h2" | "h3" | "h4" | "h5" | "h6" => {
                             out.paragraph();
                             out.text_raw("# ");
@@ -91,10 +89,13 @@ pub fn to_markdown(html: &str) -> String {
                         _ => {}
                     }
                 }
-                if !void {
+                // Nesting deeper than any real mail is not followed: the
+                // text still shows, and closing tags stay quick.
+                if !void && open.len() < MAX_DEPTH {
+                    in_li += usize::from(name == "li");
                     open.push(Open {
                         href: (name == "a").then(|| attr("href")).flatten(),
-                        in_list: open.iter().any(|o| o.name == "li"),
+                        in_list: in_li > usize::from(name == "li"),
                         name,
                         hidden,
                         quiet: style.quiet,
@@ -109,6 +110,7 @@ pub fn to_markdown(html: &str) -> String {
                     continue;
                 };
                 for element in open.drain(at..).rev().collect::<Vec<_>>() {
+                    in_li -= usize::from(element.name == "li");
                     if !element.hidden {
                         out.close(&element, &mut list);
                     }
@@ -122,6 +124,9 @@ pub fn to_markdown(html: &str) -> String {
     }
     out.finish()
 }
+
+/// Elements open at once, at most, that are followed.
+const MAX_DEPTH: usize = 256;
 
 struct Open {
     name: String,
@@ -600,5 +605,15 @@ mod tests {
         assert_eq!(to_markdown("<p>a<b> </b>b <strong></strong>c</p>"), "a b c");
         assert_eq!(to_markdown("<p>a <b>bold </b>end</p>"), "a **bold** end");
         assert_eq!(to_markdown("<li><b>Wahl&nbsp;</b></li>"), "- **Wahl**");
+    }
+
+    /// Mail made of endless unclosed tags reads quickly.
+    #[test]
+    fn deep_nesting_stays_fast() {
+        let started = std::time::Instant::now();
+        let html = format!("<p>{}hi{}</p>", "<i>".repeat(100_000), "</b>".repeat(1_000));
+        let text = to_markdown(&html);
+        assert!(text.contains("hi"));
+        assert!(started.elapsed() < std::time::Duration::from_secs(3));
     }
 }

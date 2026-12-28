@@ -40,7 +40,18 @@ let
     {
       inherit name;
       inherit (a) address;
-      password_command = lib.concatStringsSep " " (lib.toList a.passwordCommand);
+      # home-manager keeps the command as a list of words (a string is split
+      # at spaces). Words with spaces in them were written as a list on
+      # purpose and are quoted; otherwise the words are joined back, so a
+      # string with a pipe in it still works as written.
+      password_command =
+        let
+          words = lib.toList a.passwordCommand;
+        in
+        if lib.any (lib.hasInfix " ") words then
+          lib.escapeShellArgs words
+        else
+          lib.concatStringsSep " " words;
       imap = server name "imap" a.imap {
         tls = 993;
         starttls = 143;

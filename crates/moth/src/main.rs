@@ -1551,10 +1551,20 @@ impl Moth {
             }
             Msg::FileDropped(id, path) => {
                 if self.composers.contains_key(&id) {
-                    let result = Attachment::from_path(&path)
-                        .map(|a| vec![a])
-                        .map_err(|e| format!("{}: {e}", path.display()));
-                    return self.update(Msg::Attached(id, result));
+                    // Read on another thread: a large file would stall the
+                    // window.
+                    return Task::perform(
+                        async move {
+                            tokio::task::spawn_blocking(move || {
+                                Attachment::from_path(&path)
+                                    .map(|a| vec![a])
+                                    .map_err(|e| format!("{}: {e}", path.display()))
+                            })
+                            .await
+                            .unwrap_or_else(|e| Err(e.to_string()))
+                        },
+                        move |result| Msg::Attached(id, result),
+                    );
                 }
             }
             Msg::Attached(id, result) => {

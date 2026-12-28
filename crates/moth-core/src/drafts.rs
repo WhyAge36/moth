@@ -108,6 +108,7 @@ pub fn fallback_dir() -> Result<PathBuf, StoreError> {
 /// file in `dir`, attachments included, so it is not lost. Returns the path.
 pub fn write_fallback(account: &Account, draft: &Draft, dir: &Path) -> std::io::Result<PathBuf> {
     std::fs::create_dir_all(dir)?;
+    crate::store::private(dir, 0o700);
     let content = match draft.build_draft(account) {
         Ok(message) => message.formatted(),
         // Not even a draft can be built (a broken sender address): keep
@@ -129,6 +130,7 @@ pub fn write_fallback(account: &Account, draft: &Draft, dir: &Path) -> std::io::
         .find(|p| !p.exists())
         .expect("some name is free");
     std::fs::write(&path, content)?;
+    crate::store::private(&path, 0o600);
     Ok(path)
 }
 

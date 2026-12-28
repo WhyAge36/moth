@@ -48,6 +48,9 @@ pub struct Draft {
     pub attachments: Vec<Attachment>,
 }
 
+/// The largest file attached, in bytes: mail servers refuse more.
+pub const MAX_ATTACHMENT: u64 = 50_000_000;
+
 #[derive(Clone, PartialEq, Eq)]
 pub struct Attachment {
     pub name: String,
@@ -68,7 +71,17 @@ impl std::fmt::Debug for Attachment {
 
 impl Attachment {
     /// Reads a file; the content type is guessed from its extension.
+    /// The file at `path`, read whole; files over [`MAX_ATTACHMENT`] are
+    /// refused (no mail server takes them).
     pub fn from_path(path: &std::path::Path) -> std::io::Result<Self> {
+        let size = std::fs::metadata(path)?.len();
+        if size > MAX_ATTACHMENT {
+            return Err(std::io::Error::other(format!(
+                "too large to attach ({} MB; mail takes about {} MB at most)",
+                size / 1_000_000,
+                MAX_ATTACHMENT / 1_000_000
+            )));
+        }
         let data = std::fs::read(path)?;
         let name = path
             .file_name()

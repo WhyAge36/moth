@@ -64,6 +64,18 @@ pub struct Store {
     conn: Connection,
 }
 
+/// Sets `path`'s permissions to `mode` (Unix), quietly: a disk that
+/// cannot (a shared drive) keeps its own.
+pub fn private(path: &Path, mode: u32) {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = std::fs::set_permissions(path, std::fs::Permissions::from_mode(mode));
+    }
+    #[cfg(not(unix))]
+    let _ = (path, mode);
+}
+
 /// A message as sync hands it to the store.
 #[derive(Debug, Clone, Default)]
 pub struct NewMessage {
@@ -121,8 +133,13 @@ impl Store {
                 path: dir.to_owned(),
                 source,
             })?;
+            // Mail is private: the folder (and so the database and its
+            // journal files) open to you alone.
+            private(dir, 0o700);
         }
-        Self::init(Connection::open(path)?)
+        let conn = Connection::open(path)?;
+        private(path, 0o600);
+        Self::init(conn)
     }
 
     pub fn open_in_memory() -> Result<Self, StoreError> {
