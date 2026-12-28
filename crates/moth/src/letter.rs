@@ -5,6 +5,7 @@
 //! filler characters and raw tracking URLs; this cleans all of that up.
 
 use crate::links;
+use std::collections::HashMap;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Block {
@@ -566,13 +567,21 @@ fn markdown_links(text: &str) -> Vec<(Option<&str>, &str)> {
     let mut rest = text;
     while let Some(open) = rest.find('[') {
         let after = &rest[open + 1..];
-        let found = after.find("](").and_then(|close| {
+        // A label ends at the first `]`; a line break or another `[` first
+        // means there is none. Looking no further keeps this linear.
+        let close = after
+            .find(['[', ']', '\n'])
+            .filter(|&c| after[c..].starts_with("]("));
+        let found = close.and_then(|close| {
             let label = &after[..close];
             let url_part = &after[close + 2..];
-            let end = url_part.find(')')?;
+            // The address ends at `)`; it has no spaces, so stop at one.
+            let end = url_part.find([')', ' ', '\n', '\t'])?;
+            if !url_part[end..].starts_with(')') {
+                return None;
+            }
             let url = &url_part[..end];
             let ok = !label.is_empty()
-                && !label.contains('\n')
                 && !url.contains(char::is_whitespace)
                 && (url.starts_with("http") || url.starts_with("mailto:"));
             ok.then_some((label, url, open + 1 + close + 2 + end + 1))
@@ -695,6 +704,39 @@ fn marker_at(items: &[Item], i: usize) -> Option<(char, usize)> {
     Some((c, if double { 2 } else { 1 }))
 }
 
+/// The places a marker of one kind stands, for finding the first one
+/// after a point that can close a run. Each place is looked at once: one
+/// that closes is used up, and one that cannot close never will (what
+/// rules it out only ever becomes more true), so searching stays linear.
+#[derive(Default)]
+struct Closers {
+    at: Vec<usize>,
+    /// For each place, the next one not yet used up (itself if unused);
+    /// `at.len()` past the end. Followed with path halving.
+    next: Vec<usize>,
+}
+
+impl Closers {
+    fn first_from(&mut self, from: usize, closes: impl Fn(usize) -> bool) -> Option<usize> {
+        if self.next.len() != self.at.len() + 1 {
+            self.next = (0..=self.at.len()).collect();
+        }
+        let mut k = self.at.partition_point(|&p| p < from);
+        loop {
+            // The next unused place from k.
+            while self.next[k] != k {
+                self.next[k] = self.next[self.next[k]];
+                k = self.next[k];
+            }
+            let &j = self.at.get(k)?;
+            self.next[k] = k + 1;
+            if closes(j) {
+                return Some(j);
+            }
+        }
+    }
+}
+
 fn emphasis(atoms: &[Atom]) -> Vec<Run> {
     let mut items: Vec<Item> = Vec::new();
     for atom in atoms {
@@ -705,8 +747,17 @@ fn emphasis(atoms: &[Atom]) -> Vec<Run> {
     }
     let n = items.len();
     let mut hidden = vec![false; n];
-    let mut bold = vec![false; n];
-    let mut italic = vec![false; n];
+    // Where bold and italic start (+1) and end (-1), summed up afterwards:
+    // filling each range directly can take as long as the text squared.
+    let mut bold_edges = vec![0i32; n + 1];
+    let mut italic_edges = vec![0i32; n + 1];
+    // Every marker of each kind, in order, as places a run may close.
+    let mut closers: HashMap<(char, usize), Closers> = HashMap::new();
+    for j in 0..n {
+        if let Some(kind) = marker_at(&items, j) {
+            closers.entry(kind).or_default().at.push(j);
+        }
+    }
 
     let mut i = 0;
     while i < n {
@@ -719,11 +770,13 @@ fn emphasis(atoms: &[Atom]) -> Vec<Run> {
         let opens = (i == 0 || !items[i - 1].is_word())
             && items.get(i + len).is_some_and(|it| !it.is_space());
         let close = if opens {
-            (i + len + 1..n).find(|&j| {
-                !hidden[j]
-                    && marker_at(&items, j) == Some((mark, len))
-                    && !items[j - 1].is_space()
-                    && items.get(j + len).is_none_or(|it| !it.is_word())
+            closers.get_mut(&(mark, len)).and_then(|closers| {
+                closers.first_from(i + len + 1, |j| {
+                    !hidden[j]
+                        && marker_at(&items, j) == Some((mark, len))
+                        && !items[j - 1].is_space()
+                        && items.get(j + len).is_none_or(|it| !it.is_word())
+                })
             })
         } else {
             None
@@ -732,8 +785,13 @@ fn emphasis(atoms: &[Atom]) -> Vec<Run> {
             Some(j) => {
                 hidden[i..i + len].fill(true);
                 hidden[j..j + len].fill(true);
-                let flags = if len == 2 { &mut bold } else { &mut italic };
-                flags[i + len..j].fill(true);
+                let edges = if len == 2 {
+                    &mut bold_edges
+                } else {
+                    &mut italic_edges
+                };
+                edges[i + len] += 1;
+                edges[j] -= 1;
             }
             // A lone `**` is left over from formatting, never meant to be
             // read. Between two words it stood in for a lost space.
@@ -766,6 +824,17 @@ fn emphasis(atoms: &[Atom]) -> Vec<Run> {
         i += len;
     }
 
+    let sum = |edges: &[i32]| -> Vec<bool> {
+        let mut depth = 0;
+        edges[..n]
+            .iter()
+            .map(|e| {
+                depth += e;
+                depth > 0
+            })
+            .collect()
+    };
+    let (bold, italic) = (sum(&bold_edges), sum(&italic_edges));
     let mut out: Vec<Run> = Vec::new();
     for (k, item) in items.iter().enumerate() {
         if hidden[k] {
@@ -1064,5 +1133,22 @@ mod tests {
         let r = runs("see https://www.example.ch/news/2026/12/a-very-long-article-name-here");
         assert_eq!(r[1].text, "example.ch/news/\u{2026}");
         assert_eq!(runs("https://ethz.ch")[0].text, "https://ethz.ch");
+    }
+
+    /// Mail can be made of nothing but markers; reading it must not take
+    /// long (it once took as long as its length squared).
+    #[test]
+    fn marker_heavy_text_stays_fast() {
+        let started = std::time::Instant::now();
+        for body in [
+            "a _b ".repeat(40_000),
+            "[INFO x ".repeat(25_000),
+            "**a ".repeat(50_000),
+            format!("{}{}", "_a ".repeat(30_000), "x_ ".repeat(30_000)),
+        ] {
+            let _ = letter(&body, "");
+        }
+        let took = started.elapsed();
+        assert!(took < std::time::Duration::from_secs(3), "took {took:?}");
     }
 }
